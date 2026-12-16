@@ -1,0 +1,14 @@
+# Supported Python: >=3.11,<3.14
+fastapi==0.116.1
+google-api-python-client==2.179.0
+google-auth-oauthlib==1.2.2
+groq==0.31.0
+httpx==0.28.1
+langsmith==0.4.20
+pydantic==2.11.7
+pydantic-settings==2.10.1
+python-multipart==0.0.21
+qdrant-client==1.15.1
+sentence-transformers==5.1.0
+pytest==8.4.1
+uvicorn==0.35.0
