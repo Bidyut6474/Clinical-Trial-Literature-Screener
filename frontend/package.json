@@ -1,0 +1,14 @@
+{
+  "name": "litscope-frontend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5500 --strictPort",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 5500 --strictPort"
+  },
+  "devDependencies": {
+    "vite": "^6.0.0"
+  }
+}
