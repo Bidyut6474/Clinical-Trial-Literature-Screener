@@ -10,6 +10,9 @@ const screeningForm = document.querySelector("#screening-form");
 const workflowDialog = document.querySelector("#workflow-dialog");
 const workflowDetail = document.querySelector("#workflow-detail");
 const workflowDialogTitle = document.querySelector("#workflow-dialog-title");
+const studyDialog = document.querySelector("#study-dialog");
+const studyDetail = document.querySelector("#study-detail");
+const studyDialogTitle = document.querySelector("#study-dialog-title");
 const toast = document.querySelector("#toast");
 const datasetUploadForm = document.querySelector("#dataset-upload-form");
 const datasetFileInput = document.querySelector("#dataset-json");
@@ -17,12 +20,41 @@ const datasetFileName = document.querySelector("#dataset-file-name");
 const datasetUploadButton = document.querySelector("#dataset-upload-button");
 const datasetUploadStatus = document.querySelector("#dataset-upload-status");
 const apiConnection = document.querySelector("#api-connection");
+const chatForm = document.querySelector("#chat-form");
+const chatInput = document.querySelector("#chat-input");
+const chatSendButton = document.querySelector("#chat-send-button");
+const chatMessagesContainer = document.querySelector("#chat-messages");
+const chatDatasetBadge = document.querySelector("#chat-dataset-badge");
+const chatHelper = document.querySelector("#chat-helper");
+const chatClearButton = document.querySelector("#chat-clear-button");
+const newChatButton = document.querySelector("#new-chat-button");
+const chatSessionList = document.querySelector("#chat-session-list");
+const chatAttachButton = document.querySelector("#chat-attach-button");
+const chatAttachInput = document.querySelector("#chat-attach-input");
+const auditTableBody = document.querySelector("#audit-table-body");
+const auditEmptyState = document.querySelector("#audit-empty-state");
+const auditSearch = document.querySelector("#audit-search");
+const settingsGrid = document.querySelector("#settings-grid");
+const settingsRefreshButton = document.querySelector("#settings-refresh-button");
+const evalMetricsGrid = document.querySelector("#eval-metrics-grid");
+const evalRunsBody = document.querySelector("#eval-runs-body");
+const evalRunsEmpty = document.querySelector("#eval-runs-empty");
+const evalScenariosBody = document.querySelector("#eval-scenarios-body");
+const evalMonitoringPanel = document.querySelector("#eval-monitoring-panel");
+const evalScenariosPanel = document.querySelector("#eval-scenarios-panel");
 
 let workflowRuns = [];
 let activeFilter = "all";
+let activeAuditFilter = "all";
 let selectedRunId = null;
+let latestSettingsState = null;
 let toastTimer;
 let listError = "";
+let datasetReady = false;
+let chatBusy = false;
+let nextChatCounter = 2;
+let chatSessions = [{ id: "chat-1", title: "New chat", messages: [] }];
+let activeChatSessionId = "chat-1";
 
 function createElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -110,17 +142,24 @@ function runCounts(run) {
   };
 }
 
-function reviewerMarkup() {
-  const container = createElement("span", "reviewers");
-  container.setAttribute("aria-label", "LitScope workflow");
-  container.append(createElement("span", "reviewer-dot", "LS"));
-  return container;
+function projectActionLabel(status) {
+  if (status === "created") return "Run screening →";
+  if (status === "approved_for_human_review") return "Review & approve →";
+  if (status === "human_approved") return "Send email →";
+  return "View details →";
 }
 
 function createProjectCard(run) {
   const card = createElement("article", "project-card");
   const top = createElement("div", "project-card-top");
-  const category = createElement("span", "project-category", "Clinical literature");
+  const scopeLabel = [run.request.intervention, run.request.population]
+    .filter(Boolean)
+    .join(" · ");
+  const category = createElement(
+    "span",
+    "project-category",
+    scopeLabel || "Clinical literature",
+  );
   const status = createElement(
     "span",
     `project-status${run.status === "completed" ? " ready" : ""}`,
@@ -133,12 +172,12 @@ function createProjectCard(run) {
   const question = createElement(
     "p",
     "project-question",
-    `Run ${run.run_id} · ${run.request.requested_search_scope}`,
+    run.request.question || run.request.requested_search_scope,
   );
   const counts = runCounts(run);
   const progressRow = createElement("div", "project-progress-row");
   progressRow.append(
-    createElement("span", "", "Records screened"),
+    createElement("span", "", "Studies screened"),
     createElement("strong", "", `${counts.decided} / ${counts.records}`),
   );
   const track = createElement("div", "progress-track");
@@ -153,10 +192,42 @@ function createProjectCard(run) {
   meta.append(
     createElement("strong", "", counts.records.toLocaleString()),
     document.createTextNode(
-      ` records · ${counts.included.toLocaleString()} eligible`,
+      ` studies · ${counts.included.toLocaleString()} included · ${formatDate(run.search_date)}`,
     ),
   );
-  bottom.append(meta, reviewerMarkup());
+  const ctaGroup = createElement("div", "project-card-actions");
+  const deleteBtn = createElement(
+    "button",
+    "button button-outline project-delete-btn",
+    "Delete",
+  );
+  deleteBtn.type = "button";
+  deleteBtn.setAttribute("aria-label", `Delete screening: ${runTitle(run)}`);
+  deleteBtn.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    if (!window.confirm(`Delete screening "${runTitle(run)}"?`)) return;
+    deleteBtn.disabled = true;
+    try {
+      await apiRequest(`/api/v1/screenings/${run.run_id}`, { method: "DELETE" });
+      if (selectedRunId === run.run_id && workflowDialog.open) {
+        workflowDialog.close();
+      }
+      await refreshRuns();
+      showToast("Screening deleted.");
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Could not delete screening.";
+      showToast(message, "error");
+      deleteBtn.disabled = false;
+    }
+  });
+  const cta = createElement(
+    "span",
+    "project-card-cta",
+    projectActionLabel(run.status),
+  );
+  ctaGroup.append(deleteBtn, cta);
+  bottom.append(meta, ctaGroup);
 
   card.append(top, title, question, progressRow, track, bottom);
   card.tabIndex = 0;
@@ -262,6 +333,206 @@ function renderProjects() {
     (run) => projectFilterState(run) === "ready",
   ).length;
   updateDashboardSummary();
+  renderDeliveryHistory();
+  renderEvaluationMonitoring();
+}
+
+function auditPillTone(status) {
+  if (["approved", "sent"].includes(status)) return "success";
+  if (["rejected", "failed", "uncertain"].includes(status)) return "danger";
+  if (["change_requested", "awaiting_review", "approved_pending_send"].includes(status)) {
+    return "warning";
+  }
+  return "";
+}
+
+function buildAuditEntries(runs) {
+  const entries = [];
+  runs.forEach((run) => {
+    const approvals = run.approval_records || [];
+    const latestApproval = approvals[approvals.length - 1] || null;
+    const deliveries = run.delivery_records || [];
+
+    if (deliveries.length) {
+      deliveries.forEach((delivery) => {
+        const matchedApproval =
+          approvals.find(
+            (item) => item.review_version_id === delivery.approved_version_id,
+          ) || latestApproval;
+        entries.push({
+          runId: run.run_id,
+          recipient:
+            delivery.recipient ||
+            matchedApproval?.recipient ||
+            run.review_payload?.recipient ||
+            run.request.recipient ||
+            "—",
+          subject:
+            delivery.subject ||
+            matchedApproval?.subject ||
+            run.review_payload?.subject ||
+            run.request.subject ||
+            runTitle(run),
+          approvalStatus: matchedApproval?.decision || "approved",
+          deliveryStatus: delivery.status,
+          timestamp:
+            delivery.sent_at ||
+            matchedApproval?.decided_at ||
+            run.search_date,
+          errorMessage: delivery.error || "—",
+        });
+      });
+      return;
+    }
+
+    if (latestApproval) {
+      entries.push({
+        runId: run.run_id,
+        recipient:
+          latestApproval.recipient ||
+          run.review_payload?.recipient ||
+          run.request.recipient ||
+          "—",
+        subject:
+          latestApproval.subject ||
+          run.review_payload?.subject ||
+          run.request.subject ||
+          runTitle(run),
+        approvalStatus: latestApproval.decision,
+        deliveryStatus:
+          run.status === "human_approved" ? "approved_pending_send" : "not_requested",
+        timestamp: latestApproval.decided_at || run.search_date,
+        errorMessage: "—",
+      });
+      return;
+    }
+
+    entries.push({
+      runId: run.run_id,
+      recipient: run.review_payload?.recipient || run.request.recipient || "—",
+      subject: run.review_payload?.subject || run.request.subject || runTitle(run),
+      approvalStatus:
+        run.status === "approved_for_human_review" ? "awaiting_review" : "pending",
+      deliveryStatus: run.status === "failed" ? "failed" : "not_requested",
+      timestamp: run.search_date,
+      errorMessage:
+        run.status === "failed"
+          ? run.warnings?.[0] || "Workflow failed"
+          : "—",
+    });
+  });
+
+  return entries.sort(
+    (left, right) => new Date(right.timestamp) - new Date(left.timestamp),
+  );
+}
+
+function matchesAuditFilter(entry, filter) {
+  if (filter === "sent") return entry.deliveryStatus === "sent";
+  if (filter === "approved") {
+    return (
+      entry.approvalStatus === "approved" ||
+      entry.deliveryStatus === "approved_pending_send"
+    );
+  }
+  if (filter === "rejected") return entry.approvalStatus === "rejected";
+  if (filter === "failed") {
+    return ["failed", "uncertain"].includes(entry.deliveryStatus);
+  }
+  return true;
+}
+
+function renderDeliveryHistory() {
+  const allEntries = buildAuditEntries(workflowRuns);
+  const query = auditSearch.value.trim().toLocaleLowerCase();
+  const visibleEntries = allEntries.filter((entry) => {
+    if (!matchesAuditFilter(entry, activeAuditFilter)) return false;
+    if (!query) return true;
+    return `${entry.runId} ${entry.recipient} ${entry.subject} ${entry.errorMessage}`
+      .toLocaleLowerCase()
+      .includes(query);
+  });
+
+  document.querySelector("#audit-count").textContent = allEntries.length;
+  document.querySelector("#audit-heading-count").textContent = String(
+    allEntries.length,
+  ).padStart(2, "0");
+  document.querySelector("#audit-all-count").textContent = allEntries.length;
+  document.querySelector("#audit-sent-count").textContent = allEntries.filter((e) =>
+    matchesAuditFilter(e, "sent"),
+  ).length;
+  document.querySelector("#audit-approved-count").textContent = allEntries.filter(
+    (e) => matchesAuditFilter(e, "approved"),
+  ).length;
+  document.querySelector("#audit-rejected-count").textContent = allEntries.filter(
+    (e) => matchesAuditFilter(e, "rejected"),
+  ).length;
+  document.querySelector("#audit-failed-count").textContent = allEntries.filter((e) =>
+    matchesAuditFilter(e, "failed"),
+  ).length;
+
+  auditTableBody.replaceChildren(
+    ...visibleEntries.map((entry) => {
+      const tr = createElement("tr");
+
+      const idCell = createElement("td", "audit-run-id", entry.runId);
+      const recipientCell = createElement("td", "", entry.recipient);
+      const subjectCell = createElement("td", "audit-subject", entry.subject);
+      subjectCell.title = entry.subject;
+
+      const approvalCell = createElement("td");
+      approvalCell.append(
+        createElement(
+          "span",
+          `audit-pill ${auditPillTone(entry.approvalStatus)}`.trim(),
+          entry.approvalStatus.replaceAll("_", " "),
+        ),
+      );
+
+      const deliveryCell = createElement("td");
+      deliveryCell.append(
+        createElement(
+          "span",
+          `audit-pill ${auditPillTone(entry.deliveryStatus)}`.trim(),
+          entry.deliveryStatus.replaceAll("_", " "),
+        ),
+      );
+
+      const timeCell = createElement("td", "", formatDate(entry.timestamp));
+      const errorCell = createElement(
+        "td",
+        entry.errorMessage !== "—" ? "audit-error-text" : "",
+        entry.errorMessage,
+      );
+
+      const actionCell = createElement("td");
+      const viewButton = createElement(
+        "button",
+        "button button-outline audit-view-button",
+        "View details",
+      );
+      viewButton.type = "button";
+      viewButton.addEventListener("click", () => openRun(entry.runId));
+      actionCell.append(viewButton);
+
+      tr.append(
+        idCell,
+        recipientCell,
+        subjectCell,
+        approvalCell,
+        deliveryCell,
+        timeCell,
+        errorCell,
+        actionCell,
+      );
+      return tr;
+    }),
+  );
+
+  auditEmptyState.hidden = visibleEntries.length > 0;
+  auditEmptyState.textContent = allEntries.length
+    ? "No approval or delivery records match your filter."
+    : "No screening runs or delivery records yet.";
 }
 
 async function refreshRuns() {
@@ -357,6 +628,166 @@ function renderEvidence(parent, payload) {
   parent.append(section);
 }
 
+function formatReviewEmailBody(review) {
+  const lines = [
+    "Clinical literature review",
+    "",
+    "Summary",
+    review.summary || "",
+    "",
+  ];
+
+  [
+    ["synthetic", "Synthetic evidence", review.synthetic_summary],
+    ["live", "Live PubMed evidence", review.live_summary],
+  ].forEach(([sourceType, title, sourceSummary]) => {
+    if (sourceSummary) {
+      lines.push(title, sourceSummary, "");
+    }
+    const sourceRows = (review.evidence || []).filter(
+      (row) => row.source_type === sourceType,
+    );
+    if (sourceRows.length) {
+      lines.push(`${title} - evidence`);
+      sourceRows.forEach((row) => {
+        lines.push(
+          `Record: ${row.record_id}`,
+          `Publication year: ${row.publication_year ?? "Not reported"}`,
+          `Study design: ${row.study_design}`,
+          `Population: ${row.population}`,
+          `Intervention: ${row.intervention}`,
+          `Comparator: ${row.comparator || "Not reported"}`,
+          `Outcome: ${row.outcome}`,
+          `Sample size: ${row.sample_size ?? "Not reported"}`,
+          `Findings: ${row.findings}`,
+          `Citation: ${row.citation}`,
+          `Source URL: ${row.url || "Not provided"}`,
+          "",
+        );
+      });
+    }
+  });
+
+  if (review.limitations?.length) {
+    lines.push("Limitations", ...review.limitations.map((item) => `- ${item}`), "");
+  }
+  if (review.search_date) {
+    lines.push(`Search date: ${review.search_date}`);
+  }
+  if (review.recent_period) {
+    lines.push(`Recent window: ${review.recent_period}`);
+  }
+  lines.push(`Critic status: ${review.critic_status}`);
+  if (review.warnings?.length) {
+    lines.push("Warnings", ...review.warnings.map((item) => `- ${item}`));
+  }
+
+  return lines.join("\n");
+}
+
+function exportSynthesisReport(run) {
+  const source = run.review_payload || run.draft;
+  if (!source) return;
+
+  const lines = [
+    `# ${runTitle(run)}`,
+    "",
+    `- **Run ID:** ${run.run_id}`,
+    `- **Status:** ${runStatusLabel(run.status)}`,
+    `- **Question:** ${run.request.question}`,
+    `- **Search Scope:** ${run.request.requested_search_scope}`,
+    `- **Search Date:** ${formatDate(run.search_date)}`,
+    "",
+    "## Summary",
+    source.summary || "",
+    "",
+  ];
+
+  if (source.live_summary) {
+    lines.push("## Live PubMed Evidence", source.live_summary, "");
+  }
+  if (source.synthetic_summary) {
+    lines.push(
+      "## Synthetic Evidence (Test Data)",
+      `${source.synthetic_summary} (Fictional test data, not medical evidence.)`,
+      "",
+    );
+  }
+
+  const evidence = source.evidence || [];
+  if (evidence.length) {
+    lines.push(
+      "## Included Evidence",
+      "| Record ID | Source | Year | Design | Population | Intervention | Outcome | Sample Size | Citation |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      ...evidence.map(
+        (row) =>
+          `| ${row.record_id} | ${row.source_type} | ${row.publication_year ?? "—"} | ${row.study_design} | ${row.population} | ${row.intervention} | ${row.outcome} | ${row.sample_size ?? "—"} | ${row.citation} |`,
+      ),
+      "",
+    );
+  }
+
+  if (source.limitations?.length) {
+    lines.push("## Limitations", ...source.limitations.map((item) => `- ${item}`), "");
+  }
+  const warnings = source.warnings || run.warnings || [];
+  if (warnings.length) {
+    lines.push("## Warnings", ...warnings.map((item) => `- ${item}`), "");
+  }
+
+  const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `litscope-report-${run.run_id}.md`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  showToast("Research report exported.");
+}
+
+function buildEmailPreviewCard(payload, run) {
+  const card = createElement("div", "email-preview-card");
+  const meta = createElement("div", "email-preview-meta");
+
+  const toRow = createElement("div", "email-preview-row");
+  const toVal = createElement(
+    "strong",
+    "",
+    payload.recipient || "Not set (required before sending)",
+  );
+  toVal.id = "email-preview-recipient";
+  toRow.append(createElement("span", "", "To"), toVal);
+
+  const subjectRow = createElement("div", "email-preview-row");
+  const subjectVal = createElement("strong", "", payload.subject || "—");
+  subjectVal.id = "email-preview-subject";
+  subjectRow.append(createElement("span", "", "Subject"), subjectVal);
+
+  const statusRow = createElement("div", "email-preview-row");
+  statusRow.append(
+    createElement("span", "", "Approval status"),
+    createElement(
+      "span",
+      `audit-pill ${
+        run.status === "human_approved" || run.status === "completed"
+          ? "success"
+          : run.status === "rejected"
+            ? "danger"
+            : "warning"
+      }`,
+      runStatusLabel(run.status),
+    ),
+  );
+
+  meta.append(toRow, subjectRow, statusRow);
+  const body = createElement("pre", "email-preview-body", formatReviewEmailBody(payload));
+  card.append(meta, body);
+  return card;
+}
+
 function renderDecisionControls(parent, run, payload) {
   if (run.status !== "approved_for_human_review") return;
 
@@ -375,6 +806,14 @@ function renderDecisionControls(parent, run, payload) {
   subjectLabel.append(subjectInput);
   const saveButton = createElement("button", "button button-outline", "Save email details");
   saveButton.type = "submit";
+  recipientInput.addEventListener("input", () => {
+    const target = document.querySelector("#email-preview-recipient");
+    if (target) target.textContent = recipientInput.value.trim() || "Not set (required before sending)";
+  });
+  subjectInput.addEventListener("input", () => {
+    const target = document.querySelector("#email-preview-subject");
+    if (target) target.textContent = subjectInput.value.trim() || payload.subject || "—";
+  });
   editForm.append(recipientLabel, subjectLabel, saveButton);
   editForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -432,10 +871,24 @@ function renderDecisionControls(parent, run, payload) {
             }),
           ),
         decision === "request_changes"
-          ? "Revision requested. The workflow is preparing a new review."
+          ? "Fix and retry complete. A revised review version is ready."
           : decision === "approve"
             ? "Review approved."
             : "Review rejected.",
+        decision === "request_changes"
+          ? {
+              liveMode: "retry",
+              pendingTitle: "Fix and retry in progress",
+              pendingDetail:
+                "Summarizer is revising the draft from your comments and Critic is re-verifying it.",
+              pendingSteps: [
+                "Human comments",
+                "Summarizer revising",
+                "Critic verifying",
+                "New review version",
+              ],
+            }
+          : {},
       );
     });
     decisionForm.append(button);
@@ -469,15 +922,34 @@ function renderRunDetails(run) {
       await performWorkflowAction(
         () => apiRequest(`/api/v1/screenings/${run.run_id}/execute`, { method: "POST" }),
         "Screening workflow finished.",
+        {
+          liveMode: "execute",
+          pendingTitle: "Running multi-agent screening workflow…",
+          pendingDetail:
+            "Search, Eligibility, Summarizer, and Critic agents are processing this request.",
+          pendingSteps: [
+            "Search Agent",
+            "Eligibility Agent",
+            "Summarizer Agent",
+            "Critic Agent",
+          ],
+        },
       );
     });
     workflowDetail.append(executeButton);
   }
 
+  const agentSection = appendSection(
+    workflowDetail,
+    "Agent workflow / live run",
+    buildAgentWorkflowPanel(run),
+  );
+  agentSection.id = "agent-workflow-section";
+
   if (run.retrieval?.source_statuses?.length) {
     const sources = createElement("div", "source-status-grid");
     run.retrieval.source_statuses.forEach((source) => {
-      const sourceName = source.source_type === "live" ? "PubMed" : "Synthetic Qdrant";
+      const sourceName = source.source_type === "live" ? "PubMed" : "Uploaded Clinical Abstracts";
       const sourceCard = createElement("div", "source-status-card");
       sourceCard.append(
         createElement("strong", "", sourceName),
@@ -493,15 +965,26 @@ function renderRunDetails(run) {
     appendSection(workflowDetail, "Retrieval sources", sources);
   }
 
-  const counts = runCounts(run);
-  appendSection(
-    workflowDetail,
-    "Screening results",
-    `${counts.records} records retrieved · ${counts.decided} eligibility decisions · ${counts.included} included.`,
-  );
+  if ((run.records || []).length || (run.eligibility?.decisions || []).length) {
+    appendSection(
+      workflowDetail,
+      "Study screening results",
+      buildStudyScreeningSection(run),
+    );
+  } else {
+    appendSection(
+      workflowDetail,
+      "Study screening results",
+      "No records retrieved yet. Run the screening workflow to inspect studies.",
+    );
+  }
 
   if (run.critic) {
     const criticItems = [
+      ...(run.critic.unsupported_claims || []).map(
+        (item) => `Unsupported claim: ${item}`,
+      ),
+      ...(run.critic.corrections || []).map((item) => `Correction: ${item}`),
       ...(run.critic.issues || []),
       ...(run.critic.unresolved_issues || []),
       ...(run.critic.revision_instructions || []),
@@ -513,6 +996,64 @@ function renderRunDetails(run) {
         ? appendList(createElement("div"), criticItems)
         : "No unresolved critic issues.",
     );
+  }
+
+  const changeRequests = (run.approval_records || []).filter(
+    (record) => record.decision === "change_requested",
+  );
+  if (
+    run.revision_count > 0 ||
+    changeRequests.length > 0 ||
+    run.status === "changes_requested" ||
+    run.status === "revision_required"
+  ) {
+    const retryBox = createElement("div", "retry-progress-card");
+    const steps = createElement("div", "retry-steps");
+    const stepLabels = [
+      ["Summarizer revised", run.revision_count > 0 || Boolean(run.draft)],
+      [
+        `Critic ${run.critic?.approved ? "approved" : "checked"}`,
+        Boolean(run.critic?.approved),
+      ],
+      [
+        `Review v${run.review_payload?.version_id || "—"}`,
+        Boolean(run.review_payload),
+      ],
+    ];
+    stepLabels.forEach(([label, done]) => {
+      steps.append(
+        createElement(
+          "span",
+          `retry-step ${done ? "done" : "pending"}`,
+          `${done ? "✓ " : ""}${label}`,
+        ),
+      );
+    });
+    retryBox.append(
+      createElement(
+        "p",
+        "retry-summary",
+        `Revision ${run.revision_count || 0} · ${
+          run.critic?.approved
+            ? "Critic approved the revised draft for human review."
+            : "Waiting on revision or critic approval."
+        }`,
+      ),
+      steps,
+    );
+    if (changeRequests.length) {
+      const latest = changeRequests[changeRequests.length - 1];
+      if (latest.comments) {
+        retryBox.append(
+          createElement(
+            "p",
+            "evidence-metadata",
+            `Latest requested change: "${latest.comments}"`,
+          ),
+        );
+      }
+    }
+    appendSection(workflowDetail, "Fix and retry status", retryBox);
   }
 
   if (run.review_payload) {
@@ -543,40 +1084,126 @@ function renderRunDetails(run) {
       );
     }
     renderEvidence(workflowDetail, payload);
+    const exportWrap = createElement("div", "workflow-export-actions");
+    const exportButton = createElement(
+      "button",
+      "button button-outline",
+      "Export report (.md)",
+    );
+    exportButton.type = "button";
+    exportButton.addEventListener("click", () => exportSynthesisReport(run));
+    exportWrap.append(exportButton);
+    workflowDetail.append(exportWrap);
+
     appendSection(
       workflowDetail,
       "Review version",
       `Version ${payload.version_id} · SHA-256 ${payload.payload_hash}`,
     );
+    appendSection(
+      workflowDetail,
+      "Email preview",
+      buildEmailPreviewCard(payload, run),
+    );
     renderDecisionControls(workflowDetail, run, payload);
   } else if (run.draft?.summary) {
     appendSection(workflowDetail, "Draft summary", run.draft.summary);
+    const exportWrap = createElement("div", "workflow-export-actions");
+    const exportButton = createElement(
+      "button",
+      "button button-outline",
+      "Export report (.md)",
+    );
+    exportButton.type = "button";
+    exportButton.addEventListener("click", () => exportSynthesisReport(run));
+    exportWrap.append(exportButton);
+    workflowDetail.append(exportWrap);
   }
 
   if (run.eligibility?.decisions?.length) {
-    const decisions = createElement("div", "eligibility-list");
-    run.eligibility.decisions.forEach((decision) => {
-      const row = createElement("article", "eligibility-row");
-      row.append(
-        createElement(
-          "strong",
-          "",
-          `${decision.record_id} · ${decision.status.replaceAll("_", " ")}`,
-        ),
-        createElement("p", "", decision.applied_rule),
+    const buildEligibilityRow = (decision, { leftOut = false } = {}) => {
+      const row = createElement(
+        "article",
+        leftOut ? "eligibility-row left-out-row" : "eligibility-row",
       );
-      if (decision.missing_details?.length) {
+      const header = createElement("div", "eligibility-row-head");
+      header.append(createElement("strong", "", decision.record_id));
+      const badge = createElement(
+        "span",
+        `eligibility-badge ${leftOut ? "left-out" : decision.status}`.trim(),
+        leftOut ? "Left out" : decision.status.replaceAll("_", " "),
+      );
+      header.append(badge);
+      row.append(
+        header,
+        createElement(
+          "p",
+          leftOut ? "left-out-reason" : "",
+          leftOut ? `Reason: ${decision.applied_rule}` : decision.applied_rule,
+        ),
+      );
+      if (decision.supporting_quote) {
+        row.append(
+          createElement(
+            "blockquote",
+            "eligibility-quote",
+            decision.supporting_quote,
+          ),
+        );
+      }
+      if (decision.missing_detail) {
         row.append(
           createElement(
             "p",
             "evidence-metadata",
-            `Missing details: ${decision.missing_details.join("; ")}`,
+            `Missing detail: ${decision.missing_detail}`,
           ),
         );
       }
-      decisions.append(row);
-    });
-    appendSection(workflowDetail, "Eligibility decisions", decisions);
+      return row;
+    };
+
+    const keptDecisions = run.eligibility.decisions.filter(
+      (decision) => decision.status !== "exclude",
+    );
+    const leftOutDecisions = run.eligibility.decisions.filter(
+      (decision) => decision.status === "exclude",
+    );
+
+    if (keptDecisions.length) {
+      const decisions = createElement("div", "eligibility-list");
+      keptDecisions.forEach((decision) =>
+        decisions.append(buildEligibilityRow(decision)),
+      );
+      appendSection(
+        workflowDetail,
+        `Eligibility decisions (${keptDecisions.length})`,
+        decisions,
+      );
+    }
+
+    const leftOutPanel = createElement("div", "left-out-panel");
+    if (leftOutDecisions.length) {
+      leftOutPanel.append(
+        createElement(
+          "p",
+          "left-out-intro",
+          "Excluded during screening — each record's exclusion reason and supporting quote are shown below.",
+        ),
+      );
+      leftOutDecisions.forEach((decision) =>
+        leftOutPanel.append(buildEligibilityRow(decision, { leftOut: true })),
+      );
+    } else {
+      leftOutPanel.append(
+        createElement("p", "left-out-intro", "No records were left out."),
+      );
+    }
+    appendSection(
+      workflowDetail,
+      `Left out — Reason (${leftOutDecisions.length})`,
+      leftOutPanel,
+    );
   }
 
   if (run.warnings?.length && !run.review_payload?.warnings?.length) {
@@ -625,7 +1252,583 @@ function renderRunDetails(run) {
   }
 }
 
-async function performWorkflowAction(action, successMessage) {
+function buildStudyRows(run) {
+  const records = run.records || [];
+  const decisions = run.eligibility?.decisions || [];
+  const evidence =
+    run.review_payload?.evidence || run.draft?.evidence || [];
+
+  const recordById = new Map(records.map((item) => [item.source_id, item]));
+  const decisionById = new Map(decisions.map((item) => [item.record_id, item]));
+  const evidenceById = new Map(evidence.map((item) => [item.record_id, item]));
+
+  const allIds = [];
+  const seen = new Set();
+  records.forEach((item) => {
+    if (!seen.has(item.source_id)) {
+      seen.add(item.source_id);
+      allIds.push(item.source_id);
+    }
+  });
+  decisions.forEach((item) => {
+    if (!seen.has(item.record_id)) {
+      seen.add(item.record_id);
+      allIds.push(item.record_id);
+    }
+  });
+
+  return allIds.map((id) => {
+    const rec = recordById.get(id);
+    const dec = decisionById.get(id);
+    const ev = evidenceById.get(id);
+    const meta = rec?.metadata && typeof rec.metadata === "object" ? rec.metadata : {};
+    const year = rec?.publication_year ?? ev?.publication_year ?? null;
+    const sampleSize =
+      ev?.sample_size ?? (typeof meta.sample_size === "number" ? meta.sample_size : null);
+    const status = dec?.status || "pending";
+
+    return {
+      studyId: id,
+      title: rec?.title || ev?.citation || id,
+      year,
+      studyDesign: ev?.study_design || meta.study_design || "—",
+      population: ev?.population || meta.population || "—",
+      sampleSize,
+      intervention: ev?.intervention || meta.intervention || "—",
+      outcome: ev?.outcome || meta.outcome || "—",
+      status,
+      reason: dec?.applied_rule || "Pending screening",
+      source: rec?.source_type === "live"
+        ? "PubMed"
+        : rec?.source_type === "synthetic"
+          ? "Uploaded Clinical Abstracts"
+          : ev?.source_type === "live"
+            ? "PubMed"
+            : "Uploaded Clinical Abstracts",
+    };
+  });
+}
+
+function buildStudyScreeningSection(run) {
+  const rows = buildStudyRows(run);
+  const panel = createElement("div", "scr04-panel");
+
+  const summaryGrid = createElement("div", "scr04-summary-grid");
+  [
+    ["Total", rows.length],
+    ["Included", rows.filter((r) => r.status === "include").length],
+    ["Excluded", rows.filter((r) => r.status === "exclude").length],
+    ["Needs Review", rows.filter((r) => r.status === "needs_review").length],
+  ].forEach(([label, value]) => {
+    const card = createElement("div", "scr04-summary-card");
+    card.append(createElement("span", "", label), createElement("strong", "", String(value)));
+    summaryGrid.append(card);
+  });
+  panel.append(summaryGrid);
+
+  let statusFilter = "all";
+  let searchQuery = "";
+  let sortBy = "default";
+
+  const toolbar = createElement("div", "scr04-toolbar");
+  const filterGroup = createElement("div", "filter-tabs");
+  filterGroup.setAttribute("role", "group");
+  filterGroup.setAttribute("aria-label", "Filter study results");
+  [
+    ["all", "All"],
+    ["include", "Included"],
+    ["exclude", "Excluded"],
+    ["needs_review", "Needs Review"],
+  ].forEach(([key, label]) => {
+    const btn = createElement(
+      "button",
+      `filter-tab${key === "all" ? " selected" : ""}`,
+      label,
+    );
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(key === "all"));
+    btn.addEventListener("click", () => {
+      statusFilter = key;
+      filterGroup.querySelectorAll("button").forEach((tab) => {
+        const selected = tab === btn;
+        tab.classList.toggle("selected", selected);
+        tab.setAttribute("aria-pressed", String(selected));
+      });
+      renderRows();
+    });
+    filterGroup.append(btn);
+  });
+
+  const controls = createElement("div", "scr04-controls");
+  const searchWrap = createElement("label", "search-box scr04-search");
+  const searchInput = createElement("input");
+  searchInput.type = "search";
+  searchInput.placeholder = "Search ID, title, reason";
+  searchInput.setAttribute("aria-label", "Search study screening results");
+  searchInput.addEventListener("input", () => {
+    searchQuery = searchInput.value.trim().toLocaleLowerCase();
+    renderRows();
+  });
+  searchWrap.append(searchInput);
+
+  const sortSelect = createElement("select", "scr04-select");
+  sortSelect.setAttribute("aria-label", "Sort study screening results");
+  [
+    ["default", "Sort: Default"],
+    ["year_desc", "Year: Newest"],
+    ["year_asc", "Year: Oldest"],
+    ["sample_desc", "Sample size: Largest"],
+    ["sample_asc", "Sample size: Smallest"],
+  ].forEach(([value, label]) => {
+    const option = createElement("option", "", label);
+    option.value = value;
+    sortSelect.append(option);
+  });
+  sortSelect.addEventListener("change", () => {
+    sortBy = sortSelect.value;
+    renderRows();
+  });
+
+  controls.append(searchWrap, sortSelect);
+  toolbar.append(filterGroup, controls);
+  panel.append(toolbar);
+
+  const tableWrap = createElement("div", "audit-table-wrap");
+  const table = createElement("table", "audit-table scr04-table");
+  const thead = createElement("thead");
+  const headRow = createElement("tr");
+  [
+    "Study ID",
+    "Study Title",
+    "Publication Year",
+    "Study Design",
+    "Population",
+    "Sample Size",
+    "Intervention",
+    "Outcome",
+    "Eligibility Status",
+    "Screening Reason",
+    "Source",
+  ].forEach((heading) => {
+    const th = createElement("th", "", heading);
+    th.scope = "col";
+    headRow.append(th);
+  });
+  thead.append(headRow);
+  const tbody = createElement("tbody");
+  table.append(thead, tbody);
+  tableWrap.append(table);
+  const emptyNote = createElement(
+    "p",
+    "empty-state",
+    "No studies match your filter or search.",
+  );
+  emptyNote.hidden = true;
+  const hint = createElement(
+    "p",
+    "scr04-hint",
+    "Click any study row to inspect its full retrieved abstract, metadata, and screening rationale.",
+  );
+  panel.append(hint, tableWrap, emptyNote);
+
+  function renderRows() {
+    let filtered = rows.filter((row) => {
+      if (statusFilter !== "all" && row.status !== statusFilter) return false;
+      if (!searchQuery) return true;
+      return `${row.studyId} ${row.title} ${row.reason}`
+        .toLocaleLowerCase()
+        .includes(searchQuery);
+    });
+
+    if (sortBy === "year_desc") {
+      filtered = [...filtered].sort((a, b) => (b.year || 0) - (a.year || 0));
+    } else if (sortBy === "year_asc") {
+      filtered = [...filtered].sort((a, b) => (a.year || 9999) - (b.year || 9999));
+    } else if (sortBy === "sample_desc") {
+      filtered = [...filtered].sort(
+        (a, b) => (b.sampleSize || 0) - (a.sampleSize || 0),
+      );
+    } else if (sortBy === "sample_asc") {
+      filtered = [...filtered].sort(
+        (a, b) => (a.sampleSize || 999999) - (b.sampleSize || 999999),
+      );
+    }
+
+    tbody.replaceChildren(
+      ...filtered.map((row) => {
+        const tr = createElement("tr", "scr04-row-clickable");
+        tr.tabIndex = 0;
+        tr.setAttribute("role", "button");
+        tr.setAttribute("aria-label", `Inspect study ${row.studyId}`);
+        tr.addEventListener("click", () => openStudyViewer(run, row.studyId));
+        tr.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            openStudyViewer(run, row.studyId);
+          }
+        });
+
+        const statusCell = createElement("td");
+        const pillClass =
+          row.status === "include"
+            ? "success"
+            : row.status === "exclude"
+              ? "danger"
+              : "warning";
+        const statusLabel =
+          row.status === "include"
+            ? "Included"
+            : row.status === "exclude"
+              ? "Excluded"
+              : row.status === "needs_review"
+                ? "Needs Review"
+                : "Pending";
+        statusCell.append(
+          createElement("span", `audit-pill ${pillClass}`, statusLabel),
+        );
+
+        tr.append(
+          createElement("td", "audit-run-id", row.studyId),
+          createElement("td", "scr04-title-cell", row.title),
+          createElement("td", "", row.year ? String(row.year) : "—"),
+          createElement("td", "", String(row.studyDesign)),
+          createElement("td", "", String(row.population)),
+          createElement("td", "", row.sampleSize ? String(row.sampleSize) : "—"),
+          createElement("td", "", String(row.intervention)),
+          createElement("td", "", String(row.outcome)),
+          statusCell,
+          createElement("td", "scr04-reason-cell", row.reason),
+          createElement("td", "", row.source),
+        );
+        return tr;
+      }),
+    );
+    emptyNote.hidden = filtered.length > 0;
+  }
+
+  renderRows();
+  return panel;
+}
+
+function openStudyViewer(run, studyId) {
+  const rec = (run.records || []).find((item) => item.source_id === studyId);
+  const dec = (run.eligibility?.decisions || []).find(
+    (item) => item.record_id === studyId,
+  );
+  const ev = (run.review_payload?.evidence || run.draft?.evidence || []).find(
+    (item) => item.record_id === studyId,
+  );
+  const meta = rec?.metadata && typeof rec.metadata === "object" ? rec.metadata : {};
+
+  studyDetail.replaceChildren();
+  studyDialogTitle.textContent = rec?.title || ev?.citation || studyId;
+
+  const metaGrid = createElement("div", "study-meta-grid");
+  [
+    ["Study ID", studyId],
+    [
+      "Source",
+      rec?.source_type === "live" || ev?.source_type === "live"
+        ? "PubMed (live)"
+        : "Uploaded Clinical Abstracts (test data)",
+    ],
+    ["Publication year", rec?.publication_year ?? ev?.publication_year ?? "—"],
+    ["Publication date", rec?.publication_date || ev?.publication_date || "—"],
+    ["Study design", ev?.study_design || meta.study_design || "—"],
+    ["Sample size", ev?.sample_size ?? meta.sample_size ?? "—"],
+    ["Population", ev?.population || meta.population || "—"],
+    ["Intervention", ev?.intervention || meta.intervention || "—"],
+    ["Comparator", ev?.comparator || meta.comparator || "—"],
+    ["Outcome", ev?.outcome || meta.outcome || "—"],
+  ].forEach(([label, value]) => {
+    const item = createElement("div", "study-meta-item");
+    item.append(createElement("span", "", label), createElement("strong", "", String(value)));
+    metaGrid.append(item);
+  });
+  appendSection(studyDetail, "Study metadata", metaGrid);
+
+  const sourceUrl = rec?.url || ev?.url;
+  if (typeof sourceUrl === "string" && /^https?:\/\//i.test(sourceUrl)) {
+    const link = createElement("a", "evidence-link", "Open original source");
+    link.href = sourceUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    studyDetail.append(link);
+  }
+
+  appendSection(
+    studyDetail,
+    "Retrieved abstract",
+    createElement(
+      "p",
+      "study-abstract-box",
+      rec?.source_text || "Full abstract text is not available for this record.",
+    ),
+  );
+
+  if (dec) {
+    const decBox = createElement("div", "eligibility-row");
+    decBox.append(
+      createElement(
+        "strong",
+        "",
+        `Decision: ${dec.status.replaceAll("_", " ")}`,
+      ),
+      createElement("p", "", `Rule / Rationale: ${dec.applied_rule}`),
+    );
+    if (dec.supporting_quote) {
+      decBox.append(
+        createElement("blockquote", "eligibility-quote", dec.supporting_quote),
+      );
+    }
+    if (dec.missing_detail) {
+      decBox.append(
+        createElement("p", "evidence-metadata", `Missing detail: ${dec.missing_detail}`),
+      );
+    }
+    appendSection(studyDetail, "Eligibility & screening rationale", decBox);
+  }
+
+  if (ev) {
+    const evBox = createElement("div", "evidence-card");
+    if (ev.source_type === "synthetic") {
+      evBox.append(
+        createElement(
+          "p",
+          "synthetic-warning",
+          "Fictional test data, not medical evidence.",
+        ),
+      );
+    }
+    evBox.append(
+      createElement("p", "", ev.findings),
+      createElement("p", "evidence-citation", ev.citation),
+    );
+    appendSection(studyDetail, "Extracted evidence & citation", evBox);
+  }
+
+  if (!studyDialog.open) studyDialog.showModal();
+}
+
+function deriveAgentStatuses(run, liveMode = null) {
+  const sources = run.retrieval?.source_statuses || [];
+  const allSourcesFailed =
+    sources.length > 0 && sources.every((item) => item.status === "failed");
+  const hasDecisions = Boolean(run.eligibility?.decisions?.length);
+  const hasDraft = Boolean(run.draft);
+  const criticApproved = Boolean(run.critic?.approved);
+
+  if (liveMode === "execute") {
+    return [
+      ["Orchestrator", "running", "Coordinating 4-agent pipeline"],
+      ["Search Agent", "running", "Searching PubMed & Uploaded Clinical Abstracts"],
+      ["Eligibility Agent", "running", "Applying screening rules"],
+      ["Summarizer Agent", "running", "Drafting cited synthesis"],
+      ["Critic Agent", "running", "Verifying claims & citations"],
+    ];
+  }
+  if (liveMode === "retry") {
+    return [
+      ["Orchestrator", "retrying", `Revision ${(run.revision_count || 0) + 1}`],
+      ["Search Agent", "completed", `${(run.records || []).length} records cached`],
+      ["Eligibility Agent", "completed", `${(run.eligibility?.decisions || []).length} decisions`],
+      ["Summarizer Agent", "retrying", "Revising from human feedback"],
+      ["Critic Agent", "retrying", "Re-checking revised draft"],
+    ];
+  }
+
+  return [
+    [
+      "Orchestrator",
+      run.status === "failed"
+        ? "failed"
+        : run.status === "created"
+          ? "pending"
+          : run.status === "changes_requested"
+            ? "retrying"
+            : "completed",
+      runStatusLabel(run.status),
+    ],
+    [
+      "Search Agent",
+      !run.retrieval
+        ? "pending"
+        : allSourcesFailed
+          ? "failed"
+          : "completed",
+      run.retrieval
+        ? `${(run.records || []).length} records retrieved`
+        : "Waiting to run",
+    ],
+    [
+      "Eligibility Agent",
+      hasDecisions
+        ? "completed"
+        : run.status === "failed" && run.retrieval
+          ? "failed"
+          : "pending",
+      hasDecisions
+        ? `${run.eligibility.decisions.length} decisions`
+        : "Waiting for records",
+    ],
+    [
+      "Summarizer Agent",
+      run.status === "changes_requested"
+        ? "retrying"
+        : hasDraft
+          ? "completed"
+          : run.status === "failed" && hasDecisions
+            ? "failed"
+            : "pending",
+      hasDraft
+        ? `${run.draft.evidence?.length || 0} cited rows`
+        : "No draft yet",
+    ],
+    [
+      "Critic Agent",
+      run.status === "revision_required"
+        ? "retrying"
+        : criticApproved
+          ? "completed"
+          : run.critic
+            ? "failed"
+            : "pending",
+      run.critic
+        ? criticApproved
+          ? "Approved draft"
+          : "Revision required"
+        : "Waiting for draft",
+    ],
+  ];
+}
+
+function buildAgentWorkflowPanel(run, liveMode = null) {
+  const panel = createElement("div", "agent-workflow-panel");
+  panel.id = "agent-workflow-panel";
+
+  const grid = createElement("div", "agent-status-grid");
+  deriveAgentStatuses(run, liveMode).forEach(([name, state, note]) => {
+    const card = createElement("article", "agent-card");
+    card.append(
+      createElement("strong", "", name),
+      createElement("span", `agent-state-pill ${state}`, state),
+      createElement("small", "", note),
+    );
+    grid.append(card);
+  });
+  panel.append(grid);
+
+  const decisions = run.eligibility?.decisions || [];
+  const countsStrip = createElement("div", "agent-counts-strip");
+  [
+    ["Retrieved", (run.records || []).length],
+    ["Included", decisions.filter((d) => d.status === "include").length],
+    ["Excluded", decisions.filter((d) => d.status === "exclude").length],
+    ["Needs review", decisions.filter((d) => d.status === "needs_review").length],
+  ].forEach(([label, value]) => {
+    const chip = createElement("div", "agent-count-chip");
+    chip.append(createElement("span", "", label), createElement("strong", "", String(value)));
+    countsStrip.append(chip);
+  });
+  panel.append(countsStrip);
+
+  const logs = [`Run initialized (${formatDate(run.search_date)}).`];
+  if (liveMode === "execute") {
+    logs.push("Orchestrator started Search, Eligibility, Summarizer, and Critic agents.");
+  } else if (liveMode === "retry") {
+    logs.push("Orchestrator triggered Summarizer & Critic retry from human comments.");
+  }
+  if (run.retrieval) {
+    logs.push(
+      `Search Agent finished with ${(run.records || []).length} record(s).`,
+    );
+  }
+  if (decisions.length) {
+    logs.push(`Eligibility Agent evaluated ${decisions.length} study record(s).`);
+  }
+  if (run.draft) {
+    logs.push(
+      `Summarizer Agent produced synthesis with ${run.draft.evidence?.length || 0} cited row(s).`,
+    );
+  }
+  if (run.critic) {
+    logs.push(
+      `Critic Agent verdict: ${run.critic.approved ? "approved" : "revision required"}.`,
+    );
+  }
+  if (run.revision_count > 0) {
+    logs.push(`Completed ${run.revision_count} bounded revision(s).`);
+  }
+  (run.approval_records || []).forEach((item) => {
+    logs.push(
+      `Human review: ${item.decision.replaceAll("_", " ")} (${formatDate(item.decided_at)}).`,
+    );
+  });
+  (run.delivery_records || []).forEach((item) => {
+    logs.push(
+      `Email delivery ${item.status}${item.error ? `: ${item.error}` : ""}.`,
+    );
+  });
+  (run.warnings || []).forEach((warning) => {
+    logs.push(`Warning: ${warning}`);
+  });
+
+  const logList = createElement("ul", "agent-activity-log");
+  logs.forEach((entry) => logList.append(createElement("li", "", entry)));
+  panel.append(logList);
+
+  return panel;
+}
+
+async function performWorkflowAction(
+  action,
+  successMessage,
+  {
+    liveMode = null,
+    pendingTitle = "Updating workflow…",
+    pendingDetail = "",
+    pendingSteps = [],
+  } = {},
+) {
+  workflowDetail
+    .querySelectorAll(".action-error, .workflow-progress-banner")
+    .forEach((el) => el.remove());
+
+  if (liveMode) {
+    const activeRun = workflowRuns.find((item) => item.run_id === selectedRunId);
+    const existingPanel = document.querySelector("#agent-workflow-panel");
+    if (activeRun && existingPanel) {
+      existingPanel.replaceWith(buildAgentWorkflowPanel(activeRun, liveMode));
+    }
+  }
+
+  const banner = createElement("div", "workflow-progress-banner");
+  banner.setAttribute("role", "status");
+  banner.setAttribute("aria-live", "polite");
+  const head = createElement("div", "workflow-progress-head");
+  head.append(
+    createElement("span", "progress-spinner"),
+    createElement("strong", "", pendingTitle),
+  );
+  banner.append(head);
+  if (pendingDetail) {
+    banner.append(createElement("p", "workflow-progress-detail", pendingDetail));
+  }
+  if (pendingSteps.length) {
+    const stepsWrap = createElement("div", "retry-steps");
+    pendingSteps.forEach((step, index) => {
+      stepsWrap.append(
+        createElement(
+          "span",
+          `retry-step ${index === 0 ? "done" : "active"}`,
+          step,
+        ),
+      );
+    });
+    banner.append(stepsWrap);
+  }
+  workflowDetail.prepend(banner);
+
   workflowDetail
     .querySelectorAll("button, input, textarea")
     .forEach((control) => (control.disabled = true));
@@ -636,6 +1839,7 @@ async function performWorkflowAction(action, successMessage) {
     if (updatedRun) renderRunDetails(updatedRun);
     showToast(successMessage);
   } catch (error) {
+    banner.remove();
     const message = error instanceof Error ? error.message : "The workflow action failed.";
     const alert = createElement("p", "action-error", message);
     workflowDetail.prepend(alert);
@@ -669,7 +1873,7 @@ async function openRun(runId) {
 function openNewScreening() {
   screeningForm.reset();
   document.querySelector("#screening-scope").value = DEFAULT_SEARCH_SCOPE;
-  screeningDialog.showModal();
+  navigateToPage("new-screening");
   document.querySelector("#screening-question").focus();
 }
 
@@ -678,37 +1882,76 @@ function setDatasetUploadStatus(message, state = "idle") {
   datasetUploadStatus.dataset.state = state;
 }
 
+const uploadedFileCard = document.querySelector("#uploaded-file-card");
+const uploadedFileLabel = document.querySelector("#uploaded-file-label");
+const uploadedFileMeta = document.querySelector("#uploaded-file-meta");
+const datasetDeleteButton = document.querySelector("#dataset-delete-button");
+
+function renderUploadedDatasetCard(ready, filename, recordCount) {
+  if (!uploadedFileCard) return;
+  uploadedFileCard.hidden = !ready;
+  if (ready) {
+    uploadedFileLabel.textContent = filename || "Uploaded dataset (.json)";
+    uploadedFileMeta.textContent = `${recordCount} record${recordCount === 1 ? "" : "s"}`;
+  }
+}
+
 async function refreshDatasetStatus() {
   try {
     const status = await apiRequest("/api/v1/datasets/synthetic/status");
     if (status.ready) {
-      setDatasetUploadStatus(
-        `${status.records_indexed} records are indexed in Qdrant. Ready to screen.`,
-        "success",
-      );
+      setDatasetUploadStatus("", "idle");
+      renderUploadedDatasetCard(true, status.filename, status.records_indexed);
+      setChatDatasetState(true, status.records_indexed);
     } else {
-      setDatasetUploadStatus("No dataset indexed yet. Upload a JSON file to begin.");
+      setDatasetUploadStatus("No dataset uploaded yet.");
+      renderUploadedDatasetCard(false, null, 0);
+      setChatDatasetState(false, 0);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not read dataset status.";
     setDatasetUploadStatus(message, "error");
+    renderUploadedDatasetCard(false, null, 0);
+    setChatDatasetState(false, 0);
   }
+}
+
+if (datasetDeleteButton) {
+  datasetDeleteButton.addEventListener("click", async () => {
+    datasetDeleteButton.disabled = true;
+    try {
+      await apiRequest("/api/v1/datasets/synthetic", { method: "DELETE" });
+      renderUploadedDatasetCard(false, null, 0);
+      setDatasetUploadStatus("No dataset uploaded yet.");
+      setChatDatasetState(false, 0);
+      await refreshSettings();
+      showToast("Uploaded dataset deleted.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not delete dataset.";
+      showToast(message, "error");
+    } finally {
+      datasetDeleteButton.disabled = false;
+    }
+  });
 }
 
 document.querySelectorAll("[data-open-new]").forEach((button) => {
   button.addEventListener("click", openNewScreening);
 });
 document.querySelectorAll("[data-close-dialog]").forEach((button) => {
-  button.addEventListener("click", () => screeningDialog.close());
+  button.addEventListener("click", () => navigateToPage("projects"));
 });
 document.querySelector("#close-workflow-dialog").addEventListener("click", () => {
   workflowDialog.close();
 });
-screeningDialog.addEventListener("click", (event) => {
-  if (event.target === screeningDialog) screeningDialog.close();
+document.querySelector("#close-study-dialog").addEventListener("click", () => {
+  studyDialog.close();
 });
 workflowDialog.addEventListener("click", (event) => {
   if (event.target === workflowDialog) workflowDialog.close();
+});
+studyDialog.addEventListener("click", (event) => {
+  if (event.target === studyDialog) studyDialog.close();
 });
 
 document.querySelectorAll("[data-filter]").forEach((button) => {
@@ -723,6 +1966,18 @@ document.querySelectorAll("[data-filter]").forEach((button) => {
   });
 });
 projectSearch.addEventListener("input", renderProjects);
+document.querySelectorAll("[data-audit-filter]").forEach((button) => {
+  button.addEventListener("click", () => {
+    activeAuditFilter = button.dataset.auditFilter;
+    document.querySelectorAll("[data-audit-filter]").forEach((tab) => {
+      const selected = tab === button;
+      tab.classList.toggle("selected", selected);
+      tab.setAttribute("aria-pressed", String(selected));
+    });
+    renderDeliveryHistory();
+  });
+});
+auditSearch.addEventListener("input", renderDeliveryHistory);
 document.addEventListener("keydown", (event) => {
   if (
     event.key === "/" &&
@@ -733,15 +1988,43 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+const screeningDataSource = document.querySelector("#screening-data-source");
+const screeningSyntheticToggle = document.querySelector("#screening-synthetic-toggle");
+
+screeningDataSource.addEventListener("change", () => {
+  screeningSyntheticToggle.checked = screeningDataSource.value !== "pubmed";
+});
+screeningSyntheticToggle.addEventListener("change", () => {
+  if (!screeningSyntheticToggle.checked && screeningDataSource.value !== "pubmed") {
+    screeningDataSource.value = "pubmed";
+  } else if (screeningSyntheticToggle.checked && screeningDataSource.value === "pubmed") {
+    screeningDataSource.value = "both";
+  }
+});
+
 screeningForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const formData = new FormData(screeningForm);
+  const yearValue = Number.parseInt(String(formData.get("publication_year_minimum") || "2015"), 10);
+  const sampleValue = Number.parseInt(
+    String(formData.get("minimum_total_sample_size_exclusive") || "50"),
+    10,
+  );
+  const dataSource = String(formData.get("data_source") || "both");
   const request = {
     title: String(formData.get("title") || "").trim(),
     question: String(formData.get("question") || "").trim(),
     requested_search_scope: String(
       formData.get("requested_search_scope") || "",
     ).trim(),
+    population: String(formData.get("population") || "").trim(),
+    intervention: String(formData.get("intervention") || "").trim(),
+    outcome: String(formData.get("outcome") || "").trim(),
+    study_type: String(formData.get("study_type") || "").trim(),
+    publication_year_minimum: Number.isNaN(yearValue) ? 2015 : yearValue,
+    minimum_total_sample_size_exclusive: Number.isNaN(sampleValue) ? 50 : sampleValue,
+    data_source: dataSource,
+    include_synthetic: Boolean(screeningSyntheticToggle.checked),
     recipient: String(formData.get("recipient") || "").trim() || null,
     subject: String(formData.get("subject") || "").trim() || null,
   };
@@ -753,7 +2036,7 @@ screeningForm.addEventListener("submit", async (event) => {
       jsonOptions("POST", request),
     );
     await refreshRuns();
-    screeningDialog.close();
+    navigateToPage("projects");
     showToast("Screening created. Review its details and run the workflow.");
     openRun(created.run_id);
   } catch (error) {
@@ -764,9 +2047,10 @@ screeningForm.addEventListener("submit", async (event) => {
   }
 });
 
-datasetFileInput.addEventListener("change", () => {
-  const file = datasetFileInput.files && datasetFileInput.files[0];
-  datasetFileName.textContent = file ? file.name : "Choose a JSON file";
+const datasetDropzone = document.querySelector("#dataset-dropzone");
+
+function updateDatasetFileSelection(file) {
+  datasetFileName.textContent = file ? file.name : "Drop your JSON file here, or browse";
   const invalidType = file && !file.name.toLowerCase().endsWith(".json");
   const tooLarge = file && file.size > 5 * 1024 * 1024;
   datasetUploadButton.disabled = !file || Boolean(invalidType || tooLarge);
@@ -776,11 +2060,36 @@ datasetFileInput.addEventListener("change", () => {
       : tooLarge
         ? "Dataset file must be 5 MB or smaller."
         : file
-          ? "File selected. Upload to validate and index it in Qdrant."
-          : "No dataset indexed yet. Upload a JSON file to begin.",
+          ? "File selected. Click Upload abstracts to prepare your library."
+          : "No dataset uploaded yet. Choose a JSON file to begin.",
     invalidType || tooLarge ? "error" : "idle",
   );
+}
+
+datasetFileInput.addEventListener("change", () => {
+  const file = datasetFileInput.files && datasetFileInput.files[0];
+  updateDatasetFileSelection(file);
 });
+
+if (datasetDropzone) {
+  datasetDropzone.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    datasetDropzone.classList.add("drag-over");
+  });
+  datasetDropzone.addEventListener("dragleave", () => {
+    datasetDropzone.classList.remove("drag-over");
+  });
+  datasetDropzone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    datasetDropzone.classList.remove("drag-over");
+    const file = event.dataTransfer?.files?.[0];
+    if (!file) return;
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    datasetFileInput.files = transfer.files;
+    updateDatasetFileSelection(file);
+  });
+}
 
 datasetUploadForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -797,36 +2106,670 @@ datasetUploadForm.addEventListener("submit", async (event) => {
     return;
   }
 
+  const uploadProgress = document.querySelector("#upload-progress");
   const upload = new FormData();
   upload.append("file", file);
   datasetFileInput.disabled = true;
   datasetUploadButton.disabled = true;
+  if (uploadProgress) uploadProgress.hidden = false;
   setDatasetUploadStatus(
-    "Validating the JSON and indexing records in Qdrant. First-time setup may take a little longer.",
+    "Validating and preparing your abstracts. First-time setup may take a moment.",
     "working",
   );
   try {
+    const uploadedName = file.name;
     const result = await apiRequest("/api/v1/datasets/synthetic/upload", {
       method: "POST",
       body: upload,
     });
     datasetFileInput.value = "";
-    datasetFileName.textContent = "Choose a JSON file";
-    setDatasetUploadStatus(
-      `${result.records_indexed} records indexed in Qdrant. Ready to screen.`,
-      "success",
-    );
-    await refreshDatasetStatus();
-    showToast("Synthetic dataset indexed successfully.");
+    datasetFileName.textContent = "Drop your JSON file here, or browse";
+    setDatasetUploadStatus("", "idle");
+    await Promise.all([refreshDatasetStatus(), refreshSettings()]);
+    addChatMessage({
+      role: "system",
+      text: `Loaded ${result.records_indexed} records from ${uploadedName}. Ask a question below.`,
+    });
+    showToast("Dataset uploaded successfully.");
   } catch (error) {
     const message = error instanceof Error ? error.message : "Dataset upload failed.";
     setDatasetUploadStatus(message, "error");
   } finally {
+    if (uploadProgress) uploadProgress.hidden = true;
     datasetFileInput.disabled = false;
     datasetUploadButton.disabled = !(
       datasetFileInput.files && datasetFileInput.files.length > 0
     );
   }
+});
+
+function activeChatSession() {
+  let session = chatSessions.find((item) => item.id === activeChatSessionId);
+  if (!session) {
+    session = chatSessions[0];
+    activeChatSessionId = session.id;
+  }
+  return session;
+}
+
+function renderChatSessions() {
+  if (!chatSessionList) return;
+  chatSessionList.replaceChildren(
+    ...chatSessions.map((session) => {
+      const btn = createElement(
+        "button",
+        `chat-session-item${session.id === activeChatSessionId ? " active" : ""}`,
+        session.title,
+      );
+      btn.type = "button";
+      btn.title = session.title;
+      btn.addEventListener("click", () => {
+        if (chatBusy) return;
+        activeChatSessionId = session.id;
+        renderChatSessions();
+        renderChatMessages();
+      });
+      return btn;
+    }),
+  );
+}
+
+function setChatDatasetState(ready, recordCount = 0) {
+  datasetReady = Boolean(ready);
+  if (chatDatasetBadge) {
+    chatDatasetBadge.dataset.ready = String(datasetReady);
+    chatDatasetBadge.textContent = datasetReady
+      ? `Ready to help · ${recordCount} records loaded`
+      : "Upload a JSON file to begin";
+  }
+  if (chatHelper) {
+    chatHelper.textContent = datasetReady
+      ? "Ask a question about the indexed abstracts. Press Enter to send."
+      : "Upload a JSON dataset to start asking questions.";
+  }
+  updateChatSendState();
+  if (!activeChatSession().messages.length) renderChatMessages();
+}
+
+function updateChatSendState() {
+  const hasQuestion = chatInput.value.trim().length > 0;
+  chatSendButton.disabled = !datasetReady || chatBusy || !hasQuestion;
+  chatInput.disabled = chatBusy;
+}
+
+function renderCitationCard(citation, index) {
+  const card = createElement("article", "citation-card");
+  const header = createElement("div", "citation-header");
+  header.append(
+    createElement("span", "citation-badge", `[${index + 1}]`),
+    createElement("span", "citation-id", citation.record_id),
+    createElement(
+      "span",
+      `citation-source-tag ${citation.source_type === "synthetic" ? "synthetic" : ""}`.trim(),
+      citation.source_type === "synthetic" ? "Synthetic JSON" : "Live",
+    ),
+  );
+  if (citation.publication_year) {
+    header.append(createElement("span", "citation-year", String(citation.publication_year)));
+  }
+  card.append(
+    header,
+    createElement("p", "citation-title", citation.title),
+    createElement("blockquote", "citation-excerpt", citation.excerpt),
+  );
+  if (typeof citation.url === "string" && /^https?:\/\//i.test(citation.url)) {
+    const link = createElement("a", "citation-link", "Open source");
+    link.href = citation.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    card.append(link);
+  }
+  return card;
+}
+
+function renderChatMessages() {
+  const session = activeChatSession();
+  const messages = session.messages;
+  chatMessagesContainer.replaceChildren();
+  chatClearButton.hidden = messages.length === 0;
+  renderChatSessions();
+
+  if (!messages.length) {
+    const emptyText = datasetReady
+      ? "Ready to help. Ask a question about your uploaded abstracts to get an answer with citations."
+      : "Upload a JSON file using the paperclip button below (or the Upload page), then ask a question here.";
+    chatMessagesContainer.append(createElement("p", "chat-empty", emptyText));
+    return;
+  }
+
+  messages.forEach((entry) => {
+    const classes = ["chat-message", entry.role];
+    if (entry.loading) classes.push("loading");
+    const bubble = createElement("article", classes.join(" "));
+
+    if (entry.role === "user" || entry.role === "assistant") {
+      bubble.append(
+        createElement(
+          "span",
+          "chat-message-role",
+          entry.role === "user" ? "You" : "LitScope assistant",
+        ),
+      );
+    }
+
+    bubble.append(createElement("p", "chat-message-body", entry.text));
+
+    if (entry.role === "assistant" && Array.isArray(entry.citations) && entry.citations.length) {
+      const citationsWrap = createElement("div", "chat-citations");
+      citationsWrap.append(
+        createElement(
+          "p",
+          "chat-citations-heading",
+          `Citations (${entry.citations.length})`,
+        ),
+      );
+      entry.citations.forEach((citation, index) => {
+        citationsWrap.append(renderCitationCard(citation, index));
+      });
+      bubble.append(citationsWrap);
+    }
+
+    chatMessagesContainer.append(bubble);
+  });
+
+  chatMessagesContainer.scrollTop = chatMessagesContainer.scrollHeight;
+}
+
+function addChatMessage(message) {
+  const session = activeChatSession();
+  session.messages.push(message);
+  renderChatMessages();
+  return session.messages.length - 1;
+}
+
+async function submitChatQuestion() {
+  const question = chatInput.value.trim();
+  if (!question || !datasetReady || chatBusy) return;
+
+  const session = activeChatSession();
+  if (session.title === "New chat") {
+    session.title = question;
+  }
+
+  addChatMessage({ role: "user", text: question });
+  chatInput.value = "";
+  chatBusy = true;
+  updateChatSendState();
+
+  const loadingIndex = addChatMessage({
+    role: "assistant",
+    text: "Searching your uploaded abstracts and preparing an answer with citations…",
+    loading: true,
+  });
+
+  try {
+    const response = await apiRequest(
+      "/api/v1/chat",
+      jsonOptions("POST", { question }),
+    );
+    session.messages[loadingIndex] = {
+      role: "assistant",
+      text: response.answer,
+      citations: response.citations || [],
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not answer question.";
+    session.messages[loadingIndex] = {
+      role: "error",
+      text: message,
+    };
+    showToast(message, "error");
+  } finally {
+    chatBusy = false;
+    renderChatMessages();
+    updateChatSendState();
+    chatInput.focus();
+  }
+}
+
+newChatButton.addEventListener("click", () => {
+  if (chatBusy) return;
+  const newId = `chat-${nextChatCounter++}`;
+  chatSessions.unshift({ id: newId, title: "New chat", messages: [] });
+  activeChatSessionId = newId;
+  renderChatMessages();
+  chatInput.focus();
+});
+
+chatAttachButton.addEventListener("click", () => {
+  if (!chatBusy) chatAttachInput.click();
+});
+
+chatAttachInput.addEventListener("change", async () => {
+  const file = chatAttachInput.files && chatAttachInput.files[0];
+  chatAttachInput.value = "";
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith(".json") || file.size > 5 * 1024 * 1024) {
+    showToast("Choose a valid .json file no larger than 5 MB.", "error");
+    return;
+  }
+  const upload = new FormData();
+  upload.append("file", file);
+  const loadingIndex = addChatMessage({
+    role: "system",
+    text: `Uploading and preparing ${file.name}…`,
+  });
+  try {
+    const result = await apiRequest("/api/v1/datasets/synthetic/upload", {
+      method: "POST",
+      body: upload,
+    });
+    activeChatSession().messages[loadingIndex] = {
+      role: "system",
+      text: `Loaded ${result.records_indexed} records from ${file.name}. Ask a question below.`,
+    };
+    await Promise.all([refreshDatasetStatus(), refreshSettings()]);
+    showToast("Dataset uploaded and ready for chat.");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Upload failed.";
+    activeChatSession().messages[loadingIndex] = {
+      role: "error",
+      text: message,
+    };
+    showToast(message, "error");
+  } finally {
+    renderChatMessages();
+  }
+});
+
+chatInput.addEventListener("input", updateChatSendState);
+chatInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    submitChatQuestion();
+  }
+});
+chatForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  submitChatQuestion();
+});
+chatClearButton.addEventListener("click", () => {
+  if (chatBusy) return;
+  const session = activeChatSession();
+  session.messages = [];
+  session.title = "New chat";
+  renderChatMessages();
+});
+
+function createSettingsCard(title, badgeText, badgeTone, rows) {
+  const card = createElement("article", "settings-card");
+  const head = createElement("div", "settings-card-head");
+  head.append(
+    createElement("h3", "", title),
+    createElement("span", `audit-pill ${badgeTone}`.trim(), badgeText),
+  );
+  const list = createElement("dl", "settings-meta-list");
+  rows.forEach(([label, value]) => {
+    const row = createElement("div", "settings-meta-row");
+    row.append(
+      createElement("dt", "", label),
+      createElement("dd", "", String(value)),
+    );
+    list.append(row);
+  });
+  card.append(head, list);
+  return card;
+}
+
+function renderSettings(config) {
+  settingsGrid.replaceChildren(
+    createSettingsCard(
+      "Gmail OAuth",
+      config.gmail.status_label,
+      config.gmail.connected ? "success" : "warning",
+      [
+        ["Credentials file", config.gmail.credentials_present ? "Present" : "Missing"],
+        ["OAuth token", config.gmail.token_present ? "Present" : "Missing"],
+        ["Delivery gate", "Human approval required"],
+      ],
+    ),
+    createSettingsCard(
+      "PubMed source",
+      config.pubmed.configured ? "Configured" : "Email unset",
+      config.pubmed.configured ? "success" : "warning",
+      [
+        ["NCBI email", config.pubmed.configured ? "Configured" : "Not set"],
+        ["API key", config.pubmed.api_key_configured ? "Configured" : "Not set"],
+        ["Result limit", `${config.pubmed.result_limit} records`],
+        ["Timeout", `${config.pubmed.timeout_seconds}s`],
+      ],
+    ),
+    createSettingsCard(
+      "AI model",
+      config.llm.api_key_configured ? "Ready" : "Key missing",
+      config.llm.api_key_configured ? "success" : "danger",
+      [
+        ["Provider", config.llm.provider],
+        ["Model", config.llm.model],
+        ["API key", config.llm.api_key_configured ? "Configured" : "Missing"],
+        ["Timeout", `${config.llm.timeout_seconds}s`],
+      ],
+    ),
+    createSettingsCard(
+      "Local abstract index",
+      config.vector_db.records_indexed > 0 ? "Ready" : "Empty",
+      config.vector_db.records_indexed > 0 ? "success" : "warning",
+      [
+        ["Library", config.vector_db.collection],
+        ["Records loaded", config.vector_db.records_indexed],
+        ["Text matching", config.vector_db.embedding_model],
+        ["Results per search", config.vector_db.top_k],
+      ],
+    ),
+    createSettingsCard(
+      "Observability",
+      config.observability.tracing_enabled ? "Tracing on" : "Tracing off",
+      config.observability.tracing_enabled ? "success" : "",
+      [
+        ["Provider", config.observability.provider],
+        ["Project", config.observability.project],
+        [
+          "API key",
+          config.observability.api_key_configured ? "Configured" : "Not set",
+        ],
+      ],
+    ),
+    createSettingsCard(
+      "Agent & retry settings",
+      `Max ${config.agents.revision_limit} retry`,
+      "success",
+      [
+        ["Revision limit", `${config.agents.revision_limit} bounded revision`],
+        ["Environment", config.agents.environment],
+      ],
+    ),
+  );
+}
+
+async function refreshSettings() {
+  try {
+    const config = await apiRequest("/api/v1/settings");
+    latestSettingsState = config;
+    renderSettings(config);
+    renderEvaluationMonitoring();
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Could not load integration settings.";
+    settingsGrid.replaceChildren(createElement("p", "action-error", message));
+  }
+}
+
+settingsRefreshButton.addEventListener("click", async () => {
+  settingsRefreshButton.disabled = true;
+  await refreshSettings();
+  settingsRefreshButton.disabled = false;
+  showToast("Integration status refreshed.");
+});
+
+const EVALUATION_SCENARIOS = [
+  ["Normal synthetic run", "Retrieve synthetic evidence, screen, synthesize, critic-approve, and create human-review payload.", "Passed", "test_normal_synthetic_run_reaches_human_review"],
+  ["Normal live PubMed run (mock)", "PubMed records are returned and mocked-live run reaches human review.", "Passed", "test_normal_live_pubmed_run_reaches_human_review"],
+  ["Real live PubMed run", "Perform a real NCBI search and inspect its trace/evidence.", "Pending external", "Requires real network/NCBI credentials"],
+  ["Ambiguous or weak draft", "Ambiguous input stays inspectable; weak critic output enters bounded revision.", "Passed", "Ambiguous-question & critic revision tests"],
+  ["No PubMed/RAG results", "Workflow discloses empty sources without inventing evidence.", "Passed", "test_orchestrator_returns_disclosed_empty_retrieval_result"],
+  ["Temporary API failure, retry", "Transient failure retries within bounds and succeeds.", "Passed", "PubMed transient transport/status retry tests"],
+  ["Persistent API failure", "Failure beyond retry limit is surfaced cleanly without secrets.", "Passed", "Persistent PubMed failure test"],
+  ["Human approval", "Approval binds to exact payload hash/version and permits single send.", "Passed", "Approval & Gmail single-send tests"],
+  ["Human rejection", "Rejection records state and creates no send evidence.", "Passed", "Rejection & zero-send verification test"],
+  ["Gmail success (mock)", "Approved payload is sent once and Gmail message ID is stored.", "Passed", "Mock Gmail success, concurrency & retry tests"],
+  ["Gmail uncertainty (mock)", "Ambiguous result is stored and never retried automatically.", "Passed", "Mock uncertain-result fail-closed test"],
+];
+
+function createEvalMetricCard(label, value, note) {
+  const card = createElement("article", "eval-metric-card");
+  card.append(
+    createElement("span", "", label),
+    createElement("strong", "", value),
+    createElement("small", "", note),
+  );
+  return card;
+}
+
+function sourceStatusText(run, sourceType) {
+  const source = run.retrieval?.source_statuses?.find(
+    (item) => item.source_type === sourceType,
+  );
+  if (!source) return "—";
+  return `${source.status} (${source.result_count})`;
+}
+
+function renderEvaluationMonitoring() {
+  const criticRuns = workflowRuns.filter((run) => Boolean(run.critic));
+  const criticApproved = criticRuns.filter((run) => run.critic.approved).length;
+  const criticRate = criticRuns.length
+    ? `${Math.round((criticApproved / criticRuns.length) * 100)}%`
+    : "—";
+
+  const totalRevisions = workflowRuns.reduce(
+    (sum, run) => sum + (run.revision_count || 0),
+    0,
+  );
+
+  const allSources = workflowRuns.flatMap(
+    (run) => run.retrieval?.source_statuses || [],
+  );
+  const completedSources = allSources.filter(
+    (item) => item.status === "completed",
+  ).length;
+  const retrievalRate = allSources.length
+    ? `${completedSources}/${allSources.length}`
+    : "—";
+
+  const tracedRuns = workflowRuns.filter((run) => Boolean(run.trace_id)).length;
+  const tracingLabel = latestSettingsState?.observability?.tracing_enabled
+    ? "Enabled"
+    : "Disabled";
+
+  evalMetricsGrid.replaceChildren(
+    createEvalMetricCard(
+      "Critic pass rate",
+      criticRate,
+      `${criticApproved} of ${criticRuns.length} critic-checked runs`,
+    ),
+    createEvalMetricCard(
+      "Bounded revisions",
+      String(totalRevisions),
+      `Across ${workflowRuns.length} screening run${workflowRuns.length === 1 ? "" : "s"}`,
+    ),
+    createEvalMetricCard(
+      "Retrieval sources OK",
+      retrievalRate,
+      "Completed PubMed & Local Library checks",
+    ),
+    createEvalMetricCard(
+      "LangSmith tracing",
+      tracingLabel,
+      `${tracedRuns} run${tracedRuns === 1 ? "" : "s"} with trace ID`,
+    ),
+  );
+
+  const sortedRuns = [...workflowRuns].sort(
+    (left, right) => new Date(right.search_date) - new Date(left.search_date),
+  );
+  evalRunsBody.replaceChildren(
+    ...sortedRuns.map((run) => {
+      const tr = createElement("tr");
+      const statusPill = createElement(
+        "span",
+        `audit-pill ${
+          run.status === "failed"
+            ? "danger"
+            : ["completed", "human_approved", "approved_for_human_review"].includes(run.status)
+              ? "success"
+              : "warning"
+        }`,
+        runStatusLabel(run.status),
+      );
+      const statusCell = createElement("td");
+      statusCell.append(statusPill);
+
+      const criticCell = createElement("td");
+      if (run.critic) {
+        criticCell.append(
+          createElement(
+            "span",
+            `audit-pill ${run.critic.approved ? "success" : "warning"}`,
+            run.critic.approved ? "approved" : "revision required",
+          ),
+        );
+      } else {
+        criticCell.textContent = "—";
+      }
+
+      const actionCell = createElement("td");
+      const btn = createElement(
+        "button",
+        "button button-outline audit-view-button",
+        "View details",
+      );
+      btn.type = "button";
+      btn.addEventListener("click", () => openRun(run.run_id));
+      actionCell.append(btn);
+
+      tr.append(
+        createElement("td", "audit-run-id", run.run_id),
+        statusCell,
+        createElement("td", "", sourceStatusText(run, "live")),
+        createElement("td", "", sourceStatusText(run, "synthetic")),
+        criticCell,
+        createElement("td", "", String(run.revision_count || 0)),
+        createElement("td", "audit-run-id", run.trace_id || "—"),
+        actionCell,
+      );
+      return tr;
+    }),
+  );
+  evalRunsEmpty.hidden = sortedRuns.length > 0;
+
+  evalScenariosBody.replaceChildren(
+    ...EVALUATION_SCENARIOS.map(([name, expected, status, evidence]) => {
+      const tr = createElement("tr");
+      const badgeCell = createElement("td");
+      badgeCell.append(
+        createElement(
+          "span",
+          `audit-pill ${status === "Passed" ? "success" : "warning"}`,
+          status,
+        ),
+      );
+      tr.append(
+        createElement("td", "", name),
+        createElement("td", "", expected),
+        badgeCell,
+        createElement("td", "audit-run-id", evidence),
+      );
+      return tr;
+    }),
+  );
+}
+
+document.querySelectorAll("[data-eval-tab]").forEach((button) => {
+  button.addEventListener("click", () => {
+    const tabName = button.dataset.evalTab;
+    document.querySelectorAll("[data-eval-tab]").forEach((tab) => {
+      const selected = tab === button;
+      tab.classList.toggle("selected", selected);
+      tab.setAttribute("aria-pressed", String(selected));
+    });
+    evalMonitoringPanel.hidden = tabName !== "monitoring";
+    evalScenariosPanel.hidden = tabName !== "scenarios";
+  });
+});
+
+const PAGE_TITLES = {
+  overview: "Overview",
+  upload: "Upload",
+  "evidence-chat": "Evidence chat",
+  projects: "Projects",
+  "new-screening": "New screening",
+  "evidence-library": "Evidence library",
+  reports: "Reports",
+  "delivery-history": "Delivery history",
+  settings: "Settings",
+  evaluation: "Evaluation",
+};
+
+function resolvePageId(rawPath, rawHash = "") {
+  const path = String(rawPath || "")
+    .replace(/^\/+|\/+$/g, "")
+    .toLowerCase();
+  if (PAGE_TITLES[path]) return path;
+  if (path === "" || path === "index.html") {
+    const hashCleaned = String(rawHash || "").replace(/^#/, "").trim();
+    if (PAGE_TITLES[hashCleaned]) return hashCleaned;
+    return "overview";
+  }
+  return "overview";
+}
+
+function navigateToPage(pageId, { pushUrl = true } = {}) {
+  const activePage = PAGE_TITLES[pageId] ? pageId : "overview";
+
+  document.querySelectorAll(".nav-link[data-page]").forEach((link) => {
+    const isCurrent = link.dataset.page === activePage;
+    link.classList.toggle("active", isCurrent);
+    if (isCurrent) {
+      link.setAttribute("aria-current", "page");
+    } else {
+      link.removeAttribute("aria-current");
+    }
+  });
+
+  const breadcrumbCurrent = document.querySelector("#breadcrumb-current");
+  if (breadcrumbCurrent) {
+    breadcrumbCurrent.textContent = PAGE_TITLES[activePage];
+  }
+
+  document.querySelectorAll("[data-pages]").forEach((section) => {
+    const pages = section.dataset.pages.split(/\s+/);
+    section.hidden = !pages.includes(activePage);
+  });
+
+  const bottomGrid = document.querySelector(".bottom-grid");
+  if (bottomGrid) {
+    const visibleChildren = Array.from(bottomGrid.children).filter(
+      (child) => !child.hidden,
+    ).length;
+    bottomGrid.classList.toggle("single-panel", visibleChildren === 1);
+  }
+
+  const pageFooter = document.querySelector(".page-footer");
+  if (pageFooter) {
+    pageFooter.hidden = activePage === "evidence-chat";
+  }
+
+  const targetUrl = activePage === "overview" ? "/" : `/${activePage}`;
+  if (pushUrl && window.location.pathname !== targetUrl) {
+    window.history.pushState({ page: activePage }, "", targetUrl);
+  } else if (!pushUrl && window.location.hash) {
+    window.history.replaceState({ page: activePage }, "", targetUrl);
+  }
+  window.scrollTo({ top: 0, behavior: "auto" });
+}
+
+document.querySelectorAll("[data-page], [data-page-link]").forEach((link) => {
+  link.addEventListener("click", (event) => {
+    event.preventDefault();
+    const targetPage = link.dataset.page || link.dataset.pageLink;
+    navigateToPage(targetPage);
+  });
+});
+
+window.addEventListener("popstate", () => {
+  navigateToPage(
+    resolvePageId(window.location.pathname, window.location.hash),
+    { pushUrl: false },
+  );
 });
 
 async function initializeDashboard() {
@@ -846,8 +2789,48 @@ async function initializeDashboard() {
     listError = message;
     renderProjects();
   }
-  await refreshDatasetStatus();
+  await Promise.all([refreshDatasetStatus(), refreshSettings()]);
 }
 
+const THEME_STORAGE_KEY = "litscope-theme";
+const themeToggleButton = document.querySelector("#theme-toggle");
+const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+
+function applyTheme(theme) {
+  const isDark = theme === "dark";
+  document.documentElement.dataset.theme = isDark ? "dark" : "light";
+  if (themeToggleButton) {
+    themeToggleButton.setAttribute("aria-pressed", String(isDark));
+    themeToggleButton.title = isDark ? "Switch to light mode" : "Switch to dark mode";
+  }
+  if (themeColorMeta) {
+    themeColorMeta.setAttribute("content", isDark ? "#0f141a" : "#f3f5f7");
+  }
+}
+
+function getPreferredTheme() {
+  const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+  if (saved === "dark" || saved === "light") return saved;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+
+if (themeToggleButton) {
+  themeToggleButton.addEventListener("click", () => {
+    const nextTheme =
+      document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+    applyTheme(nextTheme);
+  });
+}
+
+applyTheme(getPreferredTheme());
+navigateToPage(
+  resolvePageId(window.location.pathname, window.location.hash),
+  { pushUrl: false },
+);
 renderProjects();
+renderChatMessages();
+renderEvaluationMonitoring();
 initializeDashboard();
