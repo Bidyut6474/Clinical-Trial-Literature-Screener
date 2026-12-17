@@ -64,6 +64,7 @@ function createElement(tag, className, text) {
 }
 
 function setApiConnection(connected, message) {
+  if (!apiConnection) return;
   apiConnection.dataset.state = connected ? "connected" : "disconnected";
   apiConnection.textContent = message;
 }
@@ -76,10 +77,12 @@ async function apiRequest(path, options = {}) {
     throw new Error("Cannot reach the LitScope API. Start the backend and retry.");
   }
 
+  const rawText = response.status === 204 ? "" : await response.text();
   const contentType = response.headers.get("content-type") || "";
-  const result = contentType.includes("application/json")
-    ? await response.json()
-    : null;
+  const result =
+    rawText && contentType.includes("application/json")
+      ? JSON.parse(rawText)
+      : null;
   if (!response.ok) {
     const detail = result && typeof result.detail === "string"
       ? result.detail
@@ -98,11 +101,22 @@ function jsonOptions(method, body) {
 }
 
 function showToast(message, state = "success") {
+  if (window.LitScopeUI?.toast) {
+    window.LitScopeUI.toast(message, state);
+    return;
+  }
   window.clearTimeout(toastTimer);
   toast.textContent = message;
   toast.dataset.state = state;
   toast.classList.add("visible");
   toastTimer = window.setTimeout(() => toast.classList.remove("visible"), 4200);
+}
+
+async function confirmDialog(options) {
+  if (window.LitScopeUI?.confirm) {
+    return window.LitScopeUI.confirm(options);
+  }
+  return window.confirm(options.description || options.title || "Are you sure?");
 }
 
 function runTitle(run) {
@@ -203,14 +217,22 @@ function createProjectCard(run) {
   );
   deleteBtn.type = "button";
   deleteBtn.setAttribute("aria-label", `Delete screening: ${runTitle(run)}`);
+  deleteBtn.setAttribute("data-tooltip", "Delete this screening");
   deleteBtn.addEventListener("click", async (event) => {
     event.stopPropagation();
-    if (!window.confirm(`Delete screening "${runTitle(run)}"?`)) return;
+    const confirmed = await confirmDialog({
+      title: "Delete screening?",
+      description: `Permanently remove "${runTitle(run)}" and its review history?`,
+      confirmLabel: "Delete screening",
+      cancelLabel: "Cancel",
+      destructive: true,
+    });
+    if (!confirmed) return;
     deleteBtn.disabled = true;
     try {
       await apiRequest(`/api/v1/screenings/${run.run_id}`, { method: "DELETE" });
-      if (selectedRunId === run.run_id && workflowDialog.open) {
-        workflowDialog.close();
+      if (selectedRunId === run.run_id && !document.querySelector("#screening-detail-page")?.hidden) {
+        navigateToPage("projects");
       }
       await refreshRuns();
       showToast("Screening deleted.");
@@ -243,6 +265,132 @@ function createProjectCard(run) {
   return card;
 }
 
+function renderSnapshotSummary() {
+  const summaryEl = document.querySelector("#workspace-summary");
+  const chartsEl = document.querySelector("#snapshot-charts");
+  const periodEl = document.querySelector("#snapshot-period");
+  if (!summaryEl) return;
+  const period = periodEl?.value || "month";
+  const now = Date.now();
+  const filtered = workflowRuns.filter((run) => {
+    if (period === "all") return true;
+    const ts = new Date(run.search_date).getTime();
+    if (Number.isNaN(ts)) return true;
+    const maxAgeDays = period === "week" ? 7 : 30;
+    return now - ts <= maxAgeDays * 24 * 60 * 60 * 1000;
+  });
+
+  let included = 0;
+  let excluded = 0;
+  let needsReview = 0;
+  let retrieved = 0;
+  const stageCounts = {
+    Ready: 0,
+    "In Review": 0,
+    Approved: 0,
+    Sent: 0,
+    Failed: 0,
+  };
+
+  filtered.forEach((run) => {
+    const decisions = run.eligibility?.decisions || [];
+    const counts = runCounts(run);
+    retrieved += Number(counts.records) || 0;
+    included += decisions.filter((d) => d.status === "include").length;
+    excluded += decisions.filter((d) => d.status === "exclude").length;
+    needsReview += decisions.filter((d) => d.status === "needs_review").length;
+    if (run.status === "approved_for_human_review") stageCounts["In Review"] += 1;
+    else if (run.status === "human_approved") stageCounts.Approved += 1;
+    else if (run.status === "completed") stageCounts.Sent += 1;
+    else if (run.status === "failed" || run.status === "rejected") stageCounts.Failed += 1;
+    else stageCounts.Ready += 1;
+  });
+
+  const pending = stageCounts["In Review"];
+  summaryEl.textContent =
+    `${filtered.length} screening${filtered.length === 1 ? "" : "s"} · ` +
+    `${pending} awaiting human review · ${retrieved} records retrieved.`;
+
+  if (!chartsEl) return;
+  chartsEl.replaceChildren();
+
+  const kpiRow = createElement("div", "snapshot-kpis");
+  [
+    ["Screenings", filtered.length],
+    ["Retrieved", retrieved],
+    ["Included", included],
+    ["Needs review", needsReview],
+    ["Sent", stageCounts.Sent],
+  ].forEach(([label, val]) => {
+    const box = createElement("div", "snapshot-kpi");
+    box.append(createElement("span", "", label), createElement("strong", "", String(val)));
+    kpiRow.append(box);
+  });
+
+  const totalDecisions = included + excluded + needsReview;
+  const outcomeCard = createElement("div", "snapshot-chart-box");
+  outcomeCard.append(
+    createElement("div", "snapshot-chart-title", "Eligibility breakdown"),
+  );
+  const segBar = createElement("div", "snapshot-seg-bar");
+  if (totalDecisions > 0) {
+    [
+      ["included", included],
+      ["needs-review", needsReview],
+      ["excluded", excluded],
+    ].forEach(([cls, count]) => {
+      if (count <= 0) return;
+      const seg = createElement("span", `snapshot-seg ${cls}`);
+      seg.style.width = `${(count / totalDecisions) * 100}%`;
+      segBar.append(seg);
+    });
+  } else {
+    segBar.append(createElement("span", "snapshot-seg empty"));
+  }
+  const legend = createElement("div", "snapshot-legend");
+  [
+    ["included", "Included", included],
+    ["needs-review", "Needs review", needsReview],
+    ["excluded", "Excluded", excluded],
+  ].forEach(([cls, label, count]) => {
+    const item = createElement("span", "snapshot-legend-item");
+    item.append(
+      createElement("i", `snapshot-dot ${cls}`),
+      document.createTextNode(`${label} (${count})`),
+    );
+    legend.append(item);
+  });
+  outcomeCard.append(segBar, legend);
+
+  const stageCard = createElement("div", "snapshot-chart-box");
+  stageCard.append(
+    createElement("div", "snapshot-chart-title", "Workflow stage distribution"),
+  );
+  const maxStage = Math.max(1, ...Object.values(stageCounts));
+  const barsWrap = createElement("div", "snapshot-stage-bars");
+  Object.entries(stageCounts).forEach(([label, count]) => {
+    const col = createElement("div", "snapshot-stage-col");
+    const countEl = createElement("span", "snapshot-stage-val", String(count));
+    const track = createElement("div", "snapshot-stage-track");
+    const fill = createElement("div", "snapshot-stage-fill");
+    fill.style.height = `${count === 0 ? 6 : Math.max(14, Math.round((count / maxStage) * 100))}%`;
+    if (count === 0) fill.classList.add("zero");
+    track.append(fill);
+    const lbl = createElement("span", "snapshot-stage-lbl", label);
+    col.append(countEl, track, lbl);
+    barsWrap.append(col);
+  });
+  stageCard.append(barsWrap);
+
+  const chartsGrid = createElement("div", "snapshot-charts-grid");
+  chartsGrid.append(outcomeCard, stageCard);
+  chartsEl.append(kpiRow, chartsGrid);
+}
+
+document.querySelector("#snapshot-period")?.addEventListener("change", () => {
+  renderSnapshotSummary();
+});
+
 function updateDashboardSummary() {
   const counts = workflowRuns.reduce(
     (total, run) => {
@@ -267,9 +415,7 @@ function updateDashboardSummary() {
     counts.included.toLocaleString();
   document.querySelector("#pending-review-count").textContent =
     pendingReviews.toLocaleString();
-  document.querySelector("#workspace-summary").textContent =
-    `${workflowRuns.length} screening${workflowRuns.length === 1 ? "" : "s"} · ` +
-    `${pendingReviews} awaiting human review · ${counts.records} records retrieved.`;
+  renderSnapshotSummary();
 
   const activityList = document.querySelector("#recent-activity-list");
   const recentRuns = [...workflowRuns]
@@ -535,6 +681,77 @@ function renderDeliveryHistory() {
     : "No screening runs or delivery records yet.";
 }
 
+function renderReportsPage() {
+  const tbody = document.querySelector("#reports-table-body");
+  const emptyState = document.querySelector("#reports-empty-state");
+  if (!tbody || !emptyState) return;
+
+  const reportRuns = workflowRuns.filter(
+    (run) => Boolean(run.review_payload || run.draft),
+  );
+  tbody.replaceChildren(
+    ...reportRuns.map((run) => {
+      const tr = document.createElement("tr");
+      const source = run.review_payload || run.draft;
+      const titleCell = createElement("td", "audit-subject", runTitle(run));
+      const statusCell = document.createElement("td");
+      statusCell.append(
+        createElement(
+          "span",
+          `audit-pill ${
+            run.status === "completed" || run.status === "human_approved"
+              ? "success"
+              : run.status === "rejected" || run.status === "failed"
+                ? "danger"
+                : "warning"
+          }`,
+          runStatusLabel(run.status),
+        ),
+      );
+      const evidenceCell = createElement(
+        "td",
+        "",
+        `${source?.evidence?.length || 0} cited`,
+      );
+      const criticCell = createElement(
+        "td",
+        "",
+        run.critic?.approved ? "Approved" : run.critic ? "Revision required" : "—",
+      );
+      const dateCell = createElement("td", "", formatDate(run.search_date));
+      const actionsCell = createElement("td", "reports-actions-cell");
+      const viewBtn = createElement(
+        "button",
+        "button button-outline audit-view-button",
+        "View",
+      );
+      viewBtn.type = "button";
+      viewBtn.addEventListener("click", () => openRun(run.run_id));
+      const exportBtn = createElement(
+        "button",
+        "button button-outline audit-view-button",
+        "Export .md",
+      );
+      exportBtn.type = "button";
+      exportBtn.setAttribute("data-tooltip", "Download Markdown report");
+      exportBtn.addEventListener("click", () => exportSynthesisReport(run));
+      actionsCell.append(viewBtn, exportBtn);
+
+      tr.append(
+        titleCell,
+        statusCell,
+        evidenceCell,
+        criticCell,
+        dateCell,
+        actionsCell,
+      );
+      return tr;
+    }),
+  );
+
+  emptyState.hidden = reportRuns.length > 0;
+}
+
 async function refreshRuns() {
   const runs = await apiRequest("/api/v1/screenings");
   if (!Array.isArray(runs)) {
@@ -543,6 +760,7 @@ async function refreshRuns() {
   workflowRuns = runs;
   listError = "";
   renderProjects();
+  renderReportsPage();
   return runs;
 }
 
@@ -1240,7 +1458,15 @@ function renderRunDetails(run) {
       "Send approved review by email",
     );
     sendButton.addEventListener("click", async () => {
-      if (!window.confirm("Send this currently approved review to its approved recipient?")) {
+      const confirmed = await confirmDialog({
+        title: "Send approved review?",
+        description:
+          "This will send the exact currently approved review to its approved recipient via Gmail.",
+        confirmLabel: "Send email",
+        cancelLabel: "Cancel",
+        destructive: false,
+      });
+      if (!confirmed) {
         return;
       }
       await performWorkflowAction(
@@ -1855,7 +2081,8 @@ async function openRun(runId) {
   const run = workflowRuns.find((item) => item.run_id === runId);
   if (!run) return;
   renderRunDetails(run);
-  if (!workflowDialog.open) workflowDialog.showModal();
+  navigateToPage("screening-detail");
+  window.scrollTo({ top: 0, behavior: "smooth" });
   if (!run.review_payload) return;
   try {
     const review = await apiRequest(`/api/v1/screenings/${runId}/review`);
@@ -1872,7 +2099,6 @@ async function openRun(runId) {
 
 function openNewScreening() {
   screeningForm.reset();
-  document.querySelector("#screening-scope").value = DEFAULT_SEARCH_SCOPE;
   navigateToPage("new-screening");
   document.querySelector("#screening-question").focus();
 }
@@ -1917,7 +2143,17 @@ async function refreshDatasetStatus() {
 }
 
 if (datasetDeleteButton) {
+  datasetDeleteButton.setAttribute("data-tooltip", "Remove uploaded clinical abstracts");
   datasetDeleteButton.addEventListener("click", async () => {
+    const confirmed = await confirmDialog({
+      title: "Delete uploaded abstracts?",
+      description:
+        "This removes the indexed clinical abstracts from your library until you upload a new JSON file.",
+      confirmLabel: "Delete dataset",
+      cancelLabel: "Cancel",
+      destructive: true,
+    });
+    if (!confirmed) return;
     datasetDeleteButton.disabled = true;
     try {
       await apiRequest("/api/v1/datasets/synthetic", { method: "DELETE" });
@@ -1942,13 +2178,10 @@ document.querySelectorAll("[data-close-dialog]").forEach((button) => {
   button.addEventListener("click", () => navigateToPage("projects"));
 });
 document.querySelector("#close-workflow-dialog").addEventListener("click", () => {
-  workflowDialog.close();
+  navigateToPage("projects");
 });
 document.querySelector("#close-study-dialog").addEventListener("click", () => {
   studyDialog.close();
-});
-workflowDialog.addEventListener("click", (event) => {
-  if (event.target === workflowDialog) workflowDialog.close();
 });
 studyDialog.addEventListener("click", (event) => {
   if (event.target === studyDialog) studyDialog.close();
@@ -2014,13 +2247,12 @@ screeningForm.addEventListener("submit", async (event) => {
   const request = {
     title: String(formData.get("title") || "").trim(),
     question: String(formData.get("question") || "").trim(),
-    requested_search_scope: String(
-      formData.get("requested_search_scope") || "",
-    ).trim(),
-    population: String(formData.get("population") || "").trim(),
-    intervention: String(formData.get("intervention") || "").trim(),
-    outcome: String(formData.get("outcome") || "").trim(),
-    study_type: String(formData.get("study_type") || "").trim(),
+    requested_search_scope:
+      String(formData.get("requested_search_scope") || "").trim() || undefined,
+    population: String(formData.get("population") || "").trim() || undefined,
+    intervention: String(formData.get("intervention") || "").trim() || undefined,
+    outcome: String(formData.get("outcome") || "").trim() || undefined,
+    study_type: String(formData.get("study_type") || "").trim() || undefined,
     publication_year_minimum: Number.isNaN(yearValue) ? 2015 : yearValue,
     minimum_total_sample_size_exclusive: Number.isNaN(sampleValue) ? 50 : sampleValue,
     data_source: dataSource,
@@ -2692,6 +2924,7 @@ const PAGE_TITLES = {
   "evidence-chat": "Evidence chat",
   projects: "Projects",
   "new-screening": "New screening",
+  "screening-detail": "Screening details",
   "evidence-library": "Evidence library",
   reports: "Reports",
   "delivery-history": "Delivery history",
@@ -2714,9 +2947,10 @@ function resolvePageId(rawPath, rawHash = "") {
 
 function navigateToPage(pageId, { pushUrl = true } = {}) {
   const activePage = PAGE_TITLES[pageId] ? pageId : "overview";
+  const navPage = activePage === "screening-detail" ? "projects" : activePage;
 
   document.querySelectorAll(".nav-link[data-page]").forEach((link) => {
-    const isCurrent = link.dataset.page === activePage;
+    const isCurrent = link.dataset.page === navPage;
     link.classList.toggle("active", isCurrent);
     if (isCurrent) {
       link.setAttribute("aria-current", "page");

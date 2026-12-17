@@ -371,14 +371,23 @@ class SummarizerAgent(GroqJSONAgent):
         draft = draft.model_copy(update={"evidence": normalized_evidence})
         limitations = list(draft.limitations)
         for record in included_records:
-            if not _CONFIDENCE_INTERVAL_VALUE.search(record.source_text):
+            has_ci_note = any(
+                record.source_id in item and "confidence interval" in item.lower()
+                for item in limitations
+            )
+            if not _CONFIDENCE_INTERVAL_VALUE.search(record.source_text) and not has_ci_note:
                 limitation = (
                     f"No confidence interval value was available in the retrieved "
                     f"text for [{record.source_id}]."
                 )
                 if limitation not in limitations:
                     limitations.append(limitation)
-            if not _P_VALUE.search(record.source_text):
+            has_p_note = any(
+                record.source_id in item
+                and ("p-value" in item.lower() or "p value" in item.lower())
+                for item in limitations
+            )
+            if not _P_VALUE.search(record.source_text) and not has_p_note:
                 limitation = (
                     f"No p-value was available in the retrieved text for "
                     f"[{record.source_id}]."

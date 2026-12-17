@@ -259,12 +259,20 @@ class WorkflowOrchestrator:
             source_name = (
                 "PubMed" if source_status.source_type == "live" else "Synthetic RAG"
             )
+            source_enabled = (
+                run.request.data_source in {"both", "pubmed"}
+                if source_status.source_type == "live"
+                else (
+                    run.request.include_synthetic
+                    and run.request.data_source in {"both", "synthetic"}
+                )
+            )
             if source_status.status == "failed":
                 run.warnings.append(
                     f"{source_name} retrieval failed "
                     f"({source_status.error_type}); continuing with available sources."
                 )
-            elif source_status.status == "empty":
+            elif source_status.status == "empty" and source_enabled:
                 run.warnings.append(f"{source_name} returned no matching records.")
             if source_status.limit_reached:
                 run.warnings.append(
