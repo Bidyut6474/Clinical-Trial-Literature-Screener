@@ -17,6 +17,7 @@ from backend.config import Settings, get_settings
 from backend.models import DeliveryRecord, HumanReviewPayload, WorkflowRun
 from backend.tools.approval import (
     ReviewStateError,
+    render_review_email_body,
     verify_approved_review_for_delivery,
 )
 
@@ -169,55 +170,18 @@ def _render_email(review: HumanReviewPayload) -> EmailMessage:
     message = EmailMessage()
     message["To"] = review.recipient
     message["Subject"] = review.subject
-
-    lines = [
-        "Clinical literature review",
-        "",
-        "Summary",
-        review.summary,
-        "",
-    ]
-    for source_type, title, source_summary in (
-        ("synthetic", "Synthetic evidence", review.synthetic_summary),
-        ("live", "Live PubMed evidence", review.live_summary),
-    ):
-        if source_summary:
-            lines.extend((title, source_summary, ""))
-        source_rows = [
-            row for row in review.evidence if row.source_type == source_type
-        ]
-        if source_rows:
-            lines.append(f"{title} - evidence")
-            for row in source_rows:
-                lines.extend(
-                    (
-                        f"Record: {row.record_id}",
-                        "Publication year: "
-                        f"{row.publication_year if row.publication_year is not None else 'Not reported'}",
-                        f"Study design: {row.study_design}",
-                        f"Population: {row.population}",
-                        f"Intervention: {row.intervention}",
-                        f"Comparator: {row.comparator or 'Not reported'}",
-                        f"Outcome: {row.outcome}",
-                        "Sample size: "
-                        f"{row.sample_size if row.sample_size is not None else 'Not reported'}",
-                        f"Findings: {row.findings}",
-                        f"Citation: {row.citation}",
-                        f"Source URL: {row.url or 'Not provided'}",
-                        "",
-                    )
-                )
-    if review.limitations:
-        lines.extend(("Limitations", *[f"- {item}" for item in review.limitations], ""))
-    if review.search_date is not None:
-        lines.append(f"Search date: {review.search_date.isoformat()}")
-    if review.recent_period:
-        lines.append(f"Recent window: {review.recent_period}")
-    lines.append(f"Critic status: {review.critic_status}")
-    if review.warnings:
-        lines.extend(("Warnings", *[f"- {item}" for item in review.warnings]))
-
-    message.set_content("\n".join(lines))
+    body = review.body or render_review_email_body(
+        summary=review.summary,
+        evidence=review.evidence,
+        synthetic_summary=review.synthetic_summary,
+        live_summary=review.live_summary,
+        limitations=review.limitations,
+        search_date=review.search_date,
+        recent_period=review.recent_period,
+        critic_status=review.critic_status,
+        warnings=review.warnings,
+    )
+    message.set_content(body)
     return message
 
 

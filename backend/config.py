@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,6 +11,8 @@ class Settings(BaseSettings):
         env_file=Path(__file__).resolve().parent / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
+        validate_by_name=True,
     )
 
     app_environment: Literal["development", "test", "production"] = Field(
@@ -32,6 +34,18 @@ class Settings(BaseSettings):
     groq_model: str = Field(
         default="llama-3.3-70b-versatile",
         validation_alias="GROQ_MODEL",
+    )
+    llm_timeout_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=300,
+        validation_alias="LLM_TIMEOUT_SECONDS",
+    )
+    workflow_timeout_seconds: int = Field(
+        default=300,
+        ge=1,
+        le=3600,
+        validation_alias="WORKFLOW_TIMEOUT_SECONDS",
     )
 
     pubmed_email: str = Field(default="", validation_alias="PUBMED_EMAIL")
@@ -75,11 +89,34 @@ class Settings(BaseSettings):
 
     gmail_credentials_path: Path = Field(
         default=Path("backend/secrets/gmail_credentials.json"),
-        validation_alias="GMAIL_CREDENTIALS_PATH",
+        validation_alias=AliasChoices(
+            "gmail_credentials_path",
+            "GMAIL_CREDENTIALS_PATH",
+        ),
     )
     gmail_token_path: Path = Field(
         default=Path("backend/secrets/gmail_token.json"),
-        validation_alias="GMAIL_TOKEN_PATH",
+        validation_alias=AliasChoices(
+            "gmail_token_path",
+            "GMAIL_TOKEN_PATH",
+        ),
+    )
+
+    @field_validator("gmail_credentials_path", "gmail_token_path", mode="before")
+    @classmethod
+    def resolve_gmail_paths_from_project_root(cls, value: str | Path) -> Path:
+        path = Path(value)
+        if not path.is_absolute():
+            path = Path(__file__).resolve().parents[1] / path
+        return path.resolve()
+
+    mysql_host: str = Field(default="127.0.0.1", validation_alias="MYSQL_HOST")
+    mysql_port: int = Field(default=3306, ge=1, le=65535, validation_alias="MYSQL_PORT")
+    mysql_database: str = Field(default="clinical_screener", validation_alias="MYSQL_DATABASE")
+    mysql_user: str = Field(default="root", validation_alias="MYSQL_USER")
+    mysql_password: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias="MYSQL_PASSWORD",
     )
 
 

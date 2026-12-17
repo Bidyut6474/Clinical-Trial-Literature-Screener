@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 from pathlib import Path
 import sqlite3
+from threading import RLock
 from typing import Any, Protocol, cast
 from uuid import NAMESPACE_URL, uuid5
 
@@ -58,6 +59,7 @@ class QdrantRAGRetriever:
         self._owns_client = client is None
         self._encoder = encoder
         self._indexed = False
+        self._lock = RLock()
 
     @property
     def collection_name(self) -> str:
@@ -71,50 +73,60 @@ class QdrantRAGRetriever:
         return self.search(question)
 
     def close(self) -> None:
-        if self._owns_client and self._client is not None:
-            self._client.close()
-            self._client = None
+        with self._lock:
+            if self._owns_client and self._client is not None:
+                self._client.close()
+                self._client = None
 
     def indexed_record_count(self) -> int:
-        client = self._get_client()
-        if not client.collection_exists(_COLLECTION_NAME):
-            return 0
-        return client.count(
-            collection_name=_COLLECTION_NAME,
-            exact=True,
-        ).count
+        with self._lock:
+            client = self._get_client()
+            if not client.collection_exists(_COLLECTION_NAME):
+                return 0
+            return client.count(
+                collection_name=_COLLECTION_NAME,
+                exact=True,
+            ).count
+
+    def clear_index(self) -> None:
+        with self._lock:
+            client = self._get_client()
+            if client.collection_exists(_COLLECTION_NAME):
+                client.delete_collection(_COLLECTION_NAME)
+            self._indexed = False
 
     def search(self, question: str) -> list[RetrievedRecord]:
         normalized_question = question.strip()
         if not normalized_question:
             raise ValueError("Research question must not be empty")
 
-        try:
-            self._ensure_index()
-            query_vector = self._encode([normalized_question])[0]
-            result = self._get_client().query_points(
-                collection_name=_COLLECTION_NAME,
-                query=query_vector,
-                limit=self._top_k,
-                with_payload=True,
-            )
-            return [
-                RetrievedRecord.model_validate(point.payload)
-                for point in result.points
-                if point.payload is not None
-            ]
-        except (
-            ApiException,
-            ResponseHandlingException,
-            UnexpectedResponse,
-            httpx.HTTPError,
-            OSError,
-            RequestException,
-            RuntimeError,
-            sqlite3.Error,
-            ValidationError,
-        ) as error:
-            raise RetrievalError(type(error).__name__) from error
+        with self._lock:
+            try:
+                self._ensure_index()
+                query_vector = self._encode([normalized_question])[0]
+                result = self._get_client().query_points(
+                    collection_name=_COLLECTION_NAME,
+                    query=query_vector,
+                    limit=self._top_k,
+                    with_payload=True,
+                )
+                return [
+                    RetrievedRecord.model_validate(point.payload)
+                    for point in result.points
+                    if point.payload is not None
+                ]
+            except (
+                ApiException,
+                ResponseHandlingException,
+                UnexpectedResponse,
+                httpx.HTTPError,
+                OSError,
+                RequestException,
+                RuntimeError,
+                sqlite3.Error,
+                ValidationError,
+            ) as error:
+                raise RetrievalError(type(error).__name__) from error
 
     def index_records(
         self,
@@ -132,7 +144,8 @@ class QdrantRAGRetriever:
         if len(record_ids) != len(set(record_ids)):
             raise ValueError("Synthetic records must have unique source IDs")
 
-        self._write_index(record_list, replace=replace)
+        with self._lock:
+            self._write_index(record_list, replace=replace)
         return len(record_list)
 
     def _ensure_index(self) -> None:
@@ -207,10 +220,11 @@ class QdrantRAGRetriever:
         return [[float(value) for value in vector] for vector in vectors]
 
     def _get_client(self) -> QdrantClient:
-        if self._client is None:
-            self._index_path.mkdir(parents=True, exist_ok=True)
-            self._client = QdrantClient(path=str(self._index_path))
-        return self._client
+        with self._lock:
+            if self._client is None:
+                self._index_path.mkdir(parents=True, exist_ok=True)
+                self._client = QdrantClient(path=str(self._index_path))
+            return self._client
 
     def _get_encoder(self) -> TextEncoder:
         if self._encoder is None:

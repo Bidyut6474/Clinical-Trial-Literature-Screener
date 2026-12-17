@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -10,6 +11,25 @@ from pydantic import (
     computed_field,
     model_validator,
 )
+
+
+_EMAIL_PATTERN = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
+)
+
+
+def _validate_optional_email(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 254 or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Recipient must be a valid email address")
+    local_part = cleaned.split("@", 1)[0]
+    if len(local_part) > 64 or not _EMAIL_PATTERN.match(cleaned):
+        raise ValueError("Recipient must be a valid email address")
+    return cleaned
 
 
 class ContractModel(BaseModel):
@@ -27,6 +47,36 @@ class ResearchRequest(ContractModel):
         max_length=500,
         validation_alias=AliasChoices("requested_search_scope", "search_scope"),
     )
+    population: str = Field(
+        default="adults with type 2 diabetes",
+        min_length=1,
+        max_length=200,
+    )
+    intervention: str = Field(
+        default="metformin",
+        min_length=1,
+        max_length=200,
+    )
+    comparator: str = Field(
+        default="placebo or standard care",
+        min_length=1,
+        max_length=200,
+    )
+    outcome: str = Field(
+        default="cardiovascular outcomes",
+        min_length=1,
+        max_length=200,
+    )
+    study_type: str = Field(
+        default="human randomized trials",
+        min_length=1,
+        max_length=200,
+    )
+    publication_year_minimum: int = Field(default=2015, ge=1900, le=2100)
+    publication_year_maximum: int | None = Field(default=None, ge=1900, le=2100)
+    minimum_total_sample_size_exclusive: int = Field(default=50, ge=0, le=1000000)
+    data_source: Literal["both", "pubmed", "synthetic"] = "both"
+    include_synthetic: bool = True
 
     @model_validator(mode="after")
     def normalize_request(self) -> "ResearchRequest":
@@ -50,8 +100,18 @@ class ResearchRequest(ContractModel):
         self.requested_search_scope = " ".join(self.requested_search_scope.split())
         if not self.requested_search_scope:
             raise ValueError("Requested search scope must not be empty")
+        self.comparator = " ".join(self.comparator.split())
+        if not self.comparator:
+            raise ValueError("Comparator must not be empty")
+        if (
+            self.publication_year_maximum is not None
+            and self.publication_year_maximum < self.publication_year_minimum
+        ):
+            raise ValueError(
+                "Maximum publication year must be greater than or equal to minimum publication year"
+            )
         if self.recipient is not None:
-            self.recipient = self.recipient.strip() or None
+            self.recipient = _validate_optional_email(self.recipient)
         if self.subject is not None:
             self.subject = self.subject.strip() or None
         return self
@@ -233,10 +293,12 @@ class CriticReview(ContractModel):
 
 class DemonstrationScope(ContractModel):
     intervention: str = "metformin"
+    comparator: str = "placebo or standard care"
     outcome: str = "cardiovascular outcomes"
     population: str = "adults with type 2 diabetes"
     study_type: str = "human randomized trials"
     publication_year_minimum: int = 2015
+    publication_year_maximum: int | None = None
     minimum_total_sample_size_exclusive: int = 50
     result_limit: int = Field(default=8, ge=1, le=100)
     recent_period: str = "2015 onward through the search date"
@@ -263,6 +325,7 @@ class ApprovalRecord(ContractModel):
     recipient: str | None = None
     subject: str | None = None
     decision: Literal["approved", "rejected", "change_requested"]
+    reviewer: str | None = Field(default=None, max_length=200)
     decided_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     comments: str | None = None
 
@@ -278,6 +341,7 @@ class HumanReviewPayload(ContractModel):
     payload_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     recipient: str | None = Field(default=None, max_length=254)
     subject: str = Field(min_length=1, max_length=200)
+    body: str = ""
     summary: str = Field(min_length=1)
     evidence: list[EvidenceRow]
     synthetic_summary: str = ""
@@ -297,12 +361,15 @@ class HumanReviewDecisionRequest(ContractModel):
     version_id: str = Field(min_length=1)
     payload_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     decision: Literal["approve", "reject", "request_changes"]
+    reviewer: str | None = Field(default=None, max_length=200)
     comments: str | None = Field(default=None, max_length=1000)
 
     @model_validator(mode="after")
     def require_change_request_comments(self) -> "HumanReviewDecisionRequest":
         if self.decision == "request_changes" and not (self.comments or "").strip():
             raise ValueError("Requesting changes requires specific comments")
+        if self.reviewer is not None:
+            self.reviewer = self.reviewer.strip() or None
         if self.comments is not None:
             self.comments = self.comments.strip() or None
         return self
@@ -316,6 +383,10 @@ class HumanReviewUpdate(ContractModel):
     def require_review_update(self) -> "HumanReviewUpdate":
         if not self.model_fields_set.intersection({"recipient", "subject"}):
             raise ValueError("At least one review field must be provided")
+        if "recipient" in self.model_fields_set:
+            self.recipient = _validate_optional_email(self.recipient)
+        if "subject" in self.model_fields_set and self.subject is not None:
+            self.subject = self.subject.strip() or None
         return self
 
 
@@ -350,6 +421,18 @@ class DeliveryRecord(ContractModel):
         return self
 
 
+class AgentExecutionRecord(ContractModel):
+    agent_name: str = Field(min_length=1)
+    stage: str = Field(min_length=1)
+    status: Literal["running", "completed", "failed"]
+    input: dict[str, object] = Field(default_factory=dict)
+    output: dict[str, object] = Field(default_factory=dict)
+    error: str | None = None
+    started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    completed_at: datetime | None = None
+    duration_ms: float | None = Field(default=None, ge=0)
+
+
 class WorkflowRun(ContractModel):
     run_id: str = Field(default_factory=lambda: str(uuid4()))
     request: ResearchRequest
@@ -366,6 +449,7 @@ class WorkflowRun(ContractModel):
     review_payload: HumanReviewPayload | None = None
     approval_records: list[ApprovalRecord] = Field(default_factory=list)
     delivery_records: list[DeliveryRecord] = Field(default_factory=list)
+    agent_executions: list[AgentExecutionRecord] = Field(default_factory=list)
     revision_count: int = Field(default=0, ge=0)
     status: Literal[
         "created",
@@ -383,8 +467,43 @@ class WorkflowRun(ContractModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class ChatRequest(ContractModel):
+    question: str = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def normalize_question(self) -> "ChatRequest":
+        question = " ".join(self.question.split())
+        if not question:
+            raise ValueError("Question must not be empty")
+        if any(ord(character) < 32 for character in question):
+            raise ValueError("Question contains unsupported control characters")
+        self.question = question
+        return self
+
+
+class ChatCitation(ContractModel):
+    record_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    citation: str = Field(min_length=1)
+    source_type: Literal["live", "synthetic"] = "synthetic"
+    publication_year: int | None = None
+    excerpt: str = Field(min_length=1)
+    url: str | None = None
+
+
+class ChatResponse(ContractModel):
+    question: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
+    citations: list[ChatCitation] = Field(default_factory=list)
+    records_searched: int = Field(default=0, ge=0)
+
+
 __all__ = [
+    "AgentExecutionRecord",
     "ApprovalRecord",
+    "ChatCitation",
+    "ChatRequest",
+    "ChatResponse",
     "CriticReview",
     "DemonstrationScope",
     "DeliveryRecord",

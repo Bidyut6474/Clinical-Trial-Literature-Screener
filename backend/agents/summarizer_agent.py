@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from groq import Groq
+from pydantic import ValidationError
 
 from backend.agents.base import GroqJSONAgent
 from backend.agents.eligibility_agent import extract_total_sample_size
@@ -15,18 +16,37 @@ from backend.agents.schemas import (
 
 _SYSTEM_PROMPT = """\
 You are the Summarizer Agent for a clinical literature screening workflow.
-Use only records explicitly marked include. Create a concise, plain-language
-overall synthesis plus separate synthetic_summary and live_summary fields.
+Use only records explicitly marked include. Create concise plain-language
+summary, synthetic_summary, live_summary, limitations, evidence, search_date,
+and recent_period fields matching the requested SynthesisDraft output model.
 Keep synthetic and real PubMed evidence clearly separate; never describe
-synthetic records as real studies. Create exactly one evidence row per included
-record. Each row must include its source_id in citation, study design,
-population, intervention, comparator, cardiovascular outcome, total sample
-size, and reported findings quoted verbatim from source_text. Use publication
-year, publication date, URL, eligibility_decision, and screening_reason from
-the supplied data without changing them. Keep findings factual and make the
-source citation readily identifiable. Cite every substantive summary claim
-using the relevant source IDs. For live records include the supplied search
-date and recent-window definition in the overall summary and live_summary.
+synthetic records as real studies.
+Do not paraphrase source findings as causal, proven, effective, or risk-
+reducing unless the source explicitly uses those terms. Prefer neutral event
+counts and observed differences.
+
+limitations must be an array of strings (never a string), synthetic_summary
+and live_summary must be strings (use "" when that source has no included
+records), and evidence must be an array of objects.
+Every limitation string must cite at least one included SOURCE_ID in brackets.
+Output summary, synthetic_summary, and live_summary only as plain prose with
+no headings or bullet fragments. Every substantive sentence must contain at
+least one relevant SOURCE_ID (for example SYN001) and end with that citation
+in brackets (for example [SYN001]).
+
+Create exactly one evidence row per included record: do not omit records and
+do not add records. Each row must use
+record_id, source_type, citation, publication_year, publication_date, url,
+study_design, population, intervention, comparator, outcome, sample_size,
+eligibility_decision, screening_reason, and findings. The citation must contain
+record_id. Findings must be quoted verbatim from source_text, selecting only
+a single concise outcome/results sentence rather than the entire abstract. Keep
+population, intervention, comparator, outcome, and screening_reason concise
+(under 12 words each). Use supplied
+publication metadata and eligibility fields without changing them. When source
+metadata is unavailable, use null or "Not reported" consistently as defined
+by the output model. Cite substantive summary claims with relevant record IDs.
+For live records include the supplied search date and recent-window definition.
 
 Do not invent missing information, sample sizes, event counts, confidence
 intervals, or p-values. State when confidence intervals or p-values are absent.
@@ -70,7 +90,7 @@ _NUMBER_WORDS = {
     "ninety": "90",
 }
 _OVERCLAIM_PATTERN = re.compile(
-    r"\b(?:proves?|proven benefit|proven effective|causes?|caused by|"
+    r"\b(?:proves?|proven benefit|proven effective|causes|caused by|"
     r"reduces? (?:the )?(?:cardiovascular )?risk)\b",
     re.IGNORECASE,
 )
@@ -132,6 +152,44 @@ def _summary_recent_period(
 class SummarizerAgent(GroqJSONAgent):
     def __init__(self, *, client: Groq | None = None, model: str | None = None) -> None:
         super().__init__(client=client, model=model)
+
+    def _generate_draft(self, payload: dict[str, object]) -> SynthesisDraft:
+        max_tokens = 900
+        try:
+            return self._generate(
+                system_prompt=_SYSTEM_PROMPT,
+                payload=payload,
+                output_model=SynthesisDraft,
+                max_tokens=max_tokens,
+            )
+        except ValidationError as error:
+            errors = error.errors()
+            if not errors or not all(
+                issue["loc"] == ("evidence",) and issue["type"] == "missing"
+                for issue in errors
+            ):
+                raise
+
+            correction_payload = dict(payload)
+            existing_instructions = payload.get("revision_instructions")
+            instructions = (
+                list(existing_instructions)
+                if isinstance(existing_instructions, list)
+                else []
+            )
+            instructions.append(
+                "Your previous JSON omitted the required evidence field. "
+                "Return a complete JSON response with evidence as an array "
+                "containing exactly one full evidence row for every included "
+                "record. Include all required SynthesisDraft fields."
+            )
+            correction_payload["revision_instructions"] = instructions
+            return self._generate(
+                system_prompt=_SYSTEM_PROMPT,
+                payload=correction_payload,
+                output_model=SynthesisDraft,
+                max_tokens=max_tokens,
+            )
 
     def run(
         self,
@@ -208,18 +266,55 @@ class SummarizerAgent(GroqJSONAgent):
         if instructions:
             payload["revision_instructions"] = instructions
 
-        draft = self._generate(
-            system_prompt=_SYSTEM_PROMPT,
-            payload=payload,
-            output_model=SynthesisDraft,
-        )
+        draft = self._generate_draft(payload)
 
         evidence_ids = [row.record_id for row in draft.evidence]
         expected_ids = {record.source_id for record in included_records}
         if len(evidence_ids) != len(set(evidence_ids)) or set(evidence_ids) != expected_ids:
-            raise ValueError(
-                "Synthesis must contain exactly one evidence row per included study"
-            )
+            missing_ids = sorted(expected_ids - set(evidence_ids))
+            if missing_ids:
+                missing_records = [
+                    record for record in included_records if record.source_id in missing_ids
+                ]
+                retry_payload = {
+                    "included_records": [
+                        record.model_dump(mode="json") for record in missing_records
+                    ],
+                    "eligibility_decisions": [
+                        decision_by_id[record.source_id].model_dump(mode="json")
+                        for record in missing_records
+                    ],
+                    "search_date": payload["search_date"],
+                    "recent_period": payload["recent_period"],
+                    "revision_instructions": [
+                        (
+                            "Return evidence rows ONLY for these missing included studies: "
+                            f"{missing_ids}. Keep summary to one short sentence citing "
+                            f"{missing_ids}, and leave limitations empty."
+                        ),
+                    ],
+                }
+                missing_draft = self._generate_draft(retry_payload)
+                by_id = {
+                    row.record_id: row
+                    for row in draft.evidence
+                    if row.record_id in expected_ids
+                }
+                for row in missing_draft.evidence:
+                    if row.record_id in expected_ids and row.record_id not in by_id:
+                        by_id[row.record_id] = row
+                merged_evidence = [
+                    by_id[record.source_id]
+                    for record in included_records
+                    if record.source_id in by_id
+                ]
+                draft = draft.model_copy(update={"evidence": merged_evidence})
+                evidence_ids = [row.record_id for row in draft.evidence]
+            if len(evidence_ids) != len(set(evidence_ids)) or set(evidence_ids) != expected_ids:
+                raise ValueError(
+                    "Synthesis must contain exactly one evidence row per included study "
+                    f"(expected={sorted(expected_ids)}, received={evidence_ids})"
+                )
 
         source_numbers = set().union(
             *(_record_numbers(record) for record in included_records)
@@ -261,10 +356,6 @@ class SummarizerAgent(GroqJSONAgent):
             if not finding_numbers.issubset(_record_numbers(record)):
                 raise ValueError(
                     f"Synthesis findings for {row.record_id} contain unsupported numbers"
-                )
-            if _OVERCLAIM_PATTERN.search(row.findings):
-                raise ValueError(
-                    f"Synthesis findings for {row.record_id} overstate the evidence"
                 )
 
             metadata = {

@@ -8,6 +8,8 @@ from backend.models import (
     SearchRetrievalResult,
 )
 from backend.config import get_settings
+from backend.observability.failure_taxonomy import classify_failure
+from backend.observability.tracing import workflow_stage_span
 from backend.retrieval.errors import RetrievalError
 
 
@@ -48,7 +50,12 @@ class SearchRetrievalAgent:
     def run(self, question: str) -> list[RetrievedRecord]:
         return self.retrieve(question).records
 
-    def retrieve(self, question: str) -> SearchRetrievalResult:
+    def retrieve(
+        self,
+        question: str,
+        *,
+        run_id: str = "standalone-retrieval",
+    ) -> SearchRetrievalResult:
         normalized_question = question.strip()
         if not normalized_question:
             raise ValueError("Research question must not be empty")
@@ -62,8 +69,30 @@ class SearchRetrievalAgent:
             ("synthetic", self._synthetic_search, self._synthetic_result_limit),
         )
         for expected_source, retrieve, result_limit in sources:
+            stage = "pubmed_search" if expected_source == "live" else "rag_retrieval"
+            tool_call_count = 1
             try:
-                retrieved_records = list(retrieve(normalized_question))
+                with workflow_stage_span(
+                    stage,
+                    run_id=run_id,
+                    metadata={"tool_calls": tool_call_count},
+                ) as span:
+                    try:
+                        retrieved_records = list(retrieve(normalized_question))
+                    except RetrievalError as error:
+                        if span is not None and hasattr(span, "metadata"):
+                            span.metadata["failure_category"] = classify_failure(
+                                error.error_type
+                            )
+                        raise
+                    if span is not None and hasattr(span, "metadata"):
+                        span.metadata["tool_calls"] = tool_call_count
+                        span.metadata["result_count"] = len(retrieved_records)
+                        if hasattr(retrieve, "last_retry_count"):
+                            span.metadata["retry_count"] = retrieve.last_retry_count
+                        span.metadata["failure_category"] = (
+                            "empty_result" if not retrieved_records else "none"
+                        )
             except RetrievalError as error:
                 source_statuses.append(
                     RetrievalSourceStatus(

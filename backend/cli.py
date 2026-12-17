@@ -1,8 +1,9 @@
 import argparse
-
+import logging
 from pydantic import ValidationError
 
 from backend.config import get_settings
+from backend.observability.logger import diagnostic
 
 
 def main() -> int:
@@ -120,8 +121,21 @@ def main() -> int:
         if args.execute:
             try:
                 orchestrator = build_default_orchestrator()
+                diagnostic(
+                    run_id="pending",
+                    stage="cli",
+                    event="workflow_start",
+                    message="CLI workflow execution started",
+                )
                 run = orchestrator.run(request)
             except (RuntimeError, ValueError) as error:
+                diagnostic(
+                    run_id="pending",
+                    stage="cli",
+                    event="workflow_failed",
+                    message=f"{type(error).__name__}: {error}",
+                    level=logging.ERROR,
+                )
                 print(f"Could not execute screening: {error}")
                 return 2
 

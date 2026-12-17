@@ -18,7 +18,11 @@ def build_pubmed_query(
     search_date: datetime | None = None,
 ) -> str:
     outcome_term = scope.outcome.replace(" outcomes", "")
-    through_year = (search_date or datetime.now(UTC)).year
+    through_year = (
+        scope.publication_year_maximum
+        if scope.publication_year_maximum is not None
+        else (search_date or datetime.now(UTC)).year
+    )
     return (
         f"({scope.intervention}[Title/Abstract]) "
         f"AND ({outcome_term}[Title/Abstract]) "
@@ -66,6 +70,7 @@ class PubMedRetriever:
             raise ValueError("PubMed timeout_seconds must be between 1 and 120")
         self.max_results = resolved_max_results
         self.max_retries = max_retries
+        self.last_retry_count = 0
         self._client = client
         self._owns_client = client is None
 
@@ -154,12 +159,14 @@ class PubMedRetriever:
             except httpx.TransportError:
                 if attempt >= self.max_retries:
                     raise
+                self.last_retry_count += 1
                 time.sleep(0.25 * (2**attempt))
                 continue
 
             if response.status_code in (408, 425, 429, 500, 502, 503, 504):
                 if attempt >= self.max_retries:
                     response.raise_for_status()
+                self.last_retry_count += 1
                 time.sleep(0.25 * (2**attempt))
                 continue
             response.raise_for_status()

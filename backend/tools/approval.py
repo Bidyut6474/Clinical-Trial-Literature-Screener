@@ -1,9 +1,12 @@
 import hashlib
 import json
+from collections.abc import Sequence
+from datetime import datetime
 from uuid import uuid4
 
 from backend.models import (
     ApprovalRecord,
+    EvidenceRow,
     HumanReviewDecisionRequest,
     HumanReviewPayload,
     HumanReviewUpdate,
@@ -19,6 +22,65 @@ class StaleReviewVersionError(ReviewStateError):
     """Raised when review content changed after the displayed version was made."""
 
 
+def render_review_email_body(
+    *,
+    summary: str,
+    evidence: Sequence[EvidenceRow],
+    synthetic_summary: str = "",
+    live_summary: str = "",
+    limitations: Sequence[str] = (),
+    search_date: datetime | None = None,
+    recent_period: str | None = None,
+    critic_status: str = "approved",
+    warnings: Sequence[str] = (),
+) -> str:
+    lines = [
+        "Clinical literature review",
+        "",
+        "Summary",
+        summary,
+        "",
+    ]
+    for source_type, title, source_summary in (
+        ("synthetic", "Synthetic evidence", synthetic_summary),
+        ("live", "Live PubMed evidence", live_summary),
+    ):
+        if source_summary:
+            lines.extend((title, source_summary, ""))
+        source_rows = [row for row in evidence if row.source_type == source_type]
+        if source_rows:
+            lines.append(f"{title} - evidence")
+            for row in source_rows:
+                lines.extend(
+                    (
+                        f"Record: {row.record_id}",
+                        "Publication year: "
+                        f"{row.publication_year if row.publication_year is not None else 'Not reported'}",
+                        f"Study design: {row.study_design}",
+                        f"Population: {row.population}",
+                        f"Intervention: {row.intervention}",
+                        f"Comparator: {row.comparator or 'Not reported'}",
+                        f"Outcome: {row.outcome}",
+                        "Sample size: "
+                        f"{row.sample_size if row.sample_size is not None else 'Not reported'}",
+                        f"Findings: {row.findings}",
+                        f"Citation: {row.citation}",
+                        f"Source URL: {row.url or 'Not provided'}",
+                        "",
+                    )
+                )
+    if limitations:
+        lines.extend(("Limitations", *[f"- {item}" for item in limitations], ""))
+    if search_date is not None:
+        lines.append(f"Search date: {search_date.isoformat()}")
+    if recent_period:
+        lines.append(f"Recent window: {recent_period}")
+    lines.append(f"Critic status: {critic_status}")
+    if warnings:
+        lines.extend(("Warnings", *[f"- {item}" for item in warnings]))
+    return "\n".join(lines)
+
+
 def _review_content(run: WorkflowRun) -> dict[str, object]:
     if run.draft is None:
         raise ReviewStateError("A synthesis draft is required for human review")
@@ -28,10 +90,22 @@ def _review_content(run: WorkflowRun) -> dict[str, object]:
     subject = run.request.subject or (
         f"Clinical literature review: {run.request.question[:172]}"
     )
+    body = render_review_email_body(
+        summary=run.draft.summary,
+        evidence=run.draft.evidence,
+        synthetic_summary=run.draft.synthetic_summary,
+        live_summary=run.draft.live_summary,
+        limitations=run.draft.limitations,
+        search_date=run.draft.search_date,
+        recent_period=run.draft.recent_period,
+        critic_status="approved",
+        warnings=run.warnings,
+    )
     return {
         "run_id": run.run_id,
         "recipient": run.request.recipient,
         "subject": subject,
+        "body": body,
         "summary": run.draft.summary,
         "evidence": [
             row.model_dump(mode="json") for row in run.draft.evidence
@@ -130,6 +204,7 @@ def record_review_decision(
         recipient=review_payload.recipient,
         subject=review_payload.subject,
         decision=stored_decision,
+        reviewer=decision.reviewer or "human_reviewer",
         comments=decision.comments,
     )
     run.approval_records.append(approval_record)

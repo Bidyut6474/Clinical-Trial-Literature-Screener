@@ -163,6 +163,17 @@ class EligibilityAgent:
                     year_evidence,
                 )
             )
+        if (
+            record.publication_year is not None
+            and scope.publication_year_maximum is not None
+            and record.publication_year > scope.publication_year_maximum
+        ):
+            definite_exclusions.append(
+                (
+                    f"Publication year must be {scope.publication_year_maximum} or earlier",
+                    year_evidence,
+                )
+            )
 
         sample_size, sample_evidence = extract_total_sample_size(record)
         if (
